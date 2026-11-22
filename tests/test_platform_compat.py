@@ -198,11 +198,53 @@ class WindowsHookTest(unittest.TestCase):
             "studio:claude-code-c": {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "_ssh": "studio"},
         }
         with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
-                mock.patch.object(pc, "foreground_terminal_tab", return_value="✳ D200H 포팅"):
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", return_value=("42.1.4.7", "✳ D200H 포팅")):
             self.assertEqual(hook_agents.seen_terms(), ["local:claude-code-a"])
         with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
-                mock.patch.object(pc, "foreground_terminal_tab", return_value=None):  # 맨 앞이 터미널이 아님
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", return_value=None):  # 맨 앞이 터미널이 아님
             self.assertEqual(hook_agents.seen_terms(), [])
+
+    def test_seen_terms_follows_renamed_tab(self):
+        """이름으로 한 번 찾은 탭은 탭번호를 기억해서, 탭 이름이 바뀐 뒤에도 같은 탭으로 본다."""
+        import hook_agents
+
+        sessions = {"local:a": {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "pid": 11, "_ssh": None}}
+        fg = mock.Mock(return_value=("42.1.4.7", "✳ D200H 포팅"))
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", fg):
+            self.assertEqual(hook_agents.seen_terms(), ["local:a"])  # 이름으로 찾고 기억
+            fg.return_value = ("42.1.4.7", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), ["local:a"])  # 이름이 달라도 같은 탭
+            fg.return_value = ("42.1.4.9", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), [])  # 다른 탭
+            # 같은 세션을 다른 탭에서 resume (새 pid): 옛 탭번호는 쓰지 않는다
+            hook_agents._sessions["local:a"] = {**sessions["local:a"], "pid": 12}
+            fg.return_value = ("42.1.4.7", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), [])
+
+    def test_focus_uses_and_learns_tab_id(self):
+        """칸을 누르면 기억한 탭번호를 넘기고, 고른 탭의 번호를 새로 기억한다. 끝난 세션의 번호는 버린다."""
+        import hook_agents
+
+        d = {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "pid": 11,
+             "app": "terminal", "app_pid": 500, "_ssh": None}
+        with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1.4.7")) as sel:
+            self.assertTrue(hook_agents.focus_session("local:a"))
+            sel.assert_called_with(500, "D200H 포팅", tab_id="")  # 처음: 이름으로
+            self.assertEqual(hook_agents._tab_ids, {"local:a@11": "42.1.4.7"})
+            self.assertTrue(hook_agents.focus_session("local:a"))
+            sel.assert_called_with(500, "D200H 포팅", tab_id="42.1.4.7")  # 다음: 기억한 탭부터
+            hook_agents._sessions.clear()
+            hook_agents._prune_tab_ids()
+            self.assertEqual(hook_agents._tab_ids, {})
 
     def test_foreground_tab_helper_is_reused(self):
         """맨 앞 탭 읽기: PowerShell 을 한 번 띄워 계속 쓴다 (두 번째부터 빠르다)."""
@@ -229,7 +271,8 @@ class WindowsHookTest(unittest.TestCase):
         self.assertEqual(type(first), type(second))
 
     def test_select_tab_no_match_returns_zero(self):
-        self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck"), 0)
+        self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck"), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, "", tab_id="42.0.0.0", dry_run=True), (0, ""))
 
 
 if __name__ == "__main__":

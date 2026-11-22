@@ -94,6 +94,7 @@ def state(hosts: list[str | None]) -> StudioState:
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
         _sessions[term] = d
         ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
+    _prune_tab_ids()
     # 알림·작업 중인 프로젝트를 앞쪽에 (같은 상태면 이름순)
     ordered = sorted(groups.values(), key=lambda w: (-w.attention, -w.done, -w.working, w.name))
     return StudioState(True, ordered, "hooks")
@@ -111,7 +112,7 @@ def focus_session(term: str) -> bool:
     if d.get("_ssh") is not None:
         return False  # 다른 맥에서 도는 세션: 이 맥에서 창을 띄울 수 없음
     if d.get("platform") == "win32":
-        return _focus_windows(d)
+        return _focus_windows(d, term)
     bundle, tty, cwd = d.get("bundle", ""), d.get("tty", ""), d.get("cwd", "")
     dev = f"/dev/{tty}" if tty and tty not in ("??", "-") else ""
     if bundle == "com.googlecode.iterm2" and dev:
@@ -174,29 +175,62 @@ def session_title(d: dict) -> str:
     return d.get("title") or (_codex_title(d.get("session", "")) if d.get("agent") == "codex" else "")
 
 
+# Windows Terminal: 세션 → 마지막으로 찾은 탭의 탭번호(UIA RuntimeId).
+# 처음엔 탭 이름(= 대화 제목)으로 찾고, 찾은 탭의 번호를 기억해 두면 그 뒤로 탭 이름이 바뀌어도(직접 이름 바꾸기,
+# ssh 등이 제목을 덮어씀) 그 탭으로 간다. 번호는 탭이 닫히거나 터미널을 다시 켜면 사라지고, 그때는 이름으로 다시 찾는다.
+_tab_ids: dict[str, str] = {}
+
+
+def _tab_key(term: str, d: dict) -> str:
+    """기억 키. pid 를 넣어서 같은 세션을 다른 탭에서 resume 하면(새 프로세스) 옛 탭을 쓰지 않는다."""
+    return f"{term}@{d.get('pid') or 0}"
+
+
+def _prune_tab_ids() -> None:
+    """끝난 세션의 탭번호는 버린다."""
+    live = {_tab_key(term, d) for term, d in list(_sessions.items())}
+    for k in [k for k in list(_tab_ids) if k not in live]:
+        _tab_ids.pop(k, None)
+
+
 def seen_terms() -> list[str]:
-    """Windows: 지금 맨 앞에 있는 Windows Terminal 탭에서 도는 세션들 (보고 있으니 알림을 확인한 것으로 친다)."""
+    """Windows: 지금 맨 앞에 있는 Windows Terminal 탭에서 도는 세션들 (보고 있으니 알림을 확인한 것으로 친다).
+
+    기억해 둔 탭번호가 같으면 이름이 달라도 그 탭, 아니면 이름이 같은 탭 (이때 탭번호를 새로 기억)."""
     if not platform_compat.IS_WINDOWS:
         return []
-    tab = platform_compat.foreground_terminal_tab()
-    if not tab:
+    info = platform_compat.foreground_terminal_tab_info()
+    if not info:
         return []
-    return [term for term, d in list(_sessions.items())
-            if d.get("_ssh") is None and d.get("platform") == "win32"
-            and platform_compat.tab_matches(tab, session_title(d))]
+    tab_id, tab = info
+    out = []
+    for term, d in list(_sessions.items()):
+        if d.get("_ssh") is not None or d.get("platform") != "win32":
+            continue
+        key = _tab_key(term, d)
+        if tab_id and _tab_ids.get(key) == tab_id:
+            out.append(term)
+        elif tab and platform_compat.tab_matches(tab, session_title(d)):
+            out.append(term)
+            if tab_id:
+                _tab_ids[key] = tab_id
+    return out
 
 
-def _focus_windows(d: dict) -> bool:
-    """Windows: VS Code · Cursor 는 그 프로젝트 창을 열고, Windows Terminal 은 같은 이름의 탭을 골라 앞으로,
-    그 밖은 앱 창을 앞으로."""
+def _focus_windows(d: dict, term: str = "") -> bool:
+    """Windows: VS Code · Cursor 는 그 프로젝트 창을 열고, Windows Terminal 은 그 세션의 탭을 골라 앞으로
+    (기억해 둔 탭, 없으면 같은 이름의 탭), 그 밖은 앱 창을 앞으로."""
     app, cwd, app_pid = d.get("app", ""), d.get("cwd", ""), int(d.get("app_pid") or 0)
     if app in ("code", "cursor") and cwd and platform_compat.run_cli(app, cwd):
         return True
-    title = session_title(d)
+    title, key = session_title(d), _tab_key(term, d)
+    known = _tab_ids.get(key, "")
     # Codex 는 작업을 백그라운드 프로세스가 해서 어느 창인지(app) 모를 때가 많다 → 제목으로 모든 터미널 창에서 찾는다
-    if title and app in ("terminal", ""):
-        hwnd = platform_compat.select_terminal_tab(app_pid if app else 0, title)
+    if (title or known) and app in ("terminal", ""):
+        hwnd, tab_id = platform_compat.select_terminal_tab(app_pid if app else 0, title, tab_id=known)
         if hwnd:
+            if tab_id:
+                _tab_ids[key] = tab_id
             return platform_compat.activate_hwnd(hwnd) or True  # 탭은 골랐다 (앞으로 오기는 Windows 가 막을 수 있음)
     return platform_compat.activate_pid(app_pid)
 

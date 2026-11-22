@@ -261,54 +261,67 @@ def activate_hwnd(hwnd: int) -> bool:
     return bool(user32.SetForegroundWindow(hwnd))
 
 
-# Windows Terminal 탭 고르기: UI Automation 으로 탭 이름이 같은 탭을 선택하고 그 창 핸들을 출력한다.
-# Claude Code 는 탭 제목 앞에 상태 기호(✳ ◑ ⠂ 등)를 붙이므로 글자·숫자가 나오기 전까지는 빼고 비교한다.
-# Codex 는 '대화 제목 | 프로젝트' 로 붙이므로 '제목 | ' 로 시작해도 같은 탭으로 본다.
+# Windows Terminal 탭 고르기 (UI Automation). 고른 탭의 "창 핸들 탭번호" 를 출력한다.
+#  1) 탭번호(AGENTDECK_TAB_ID)가 있으면 그 탭부터. 탭번호는 UIA RuntimeId 로, 탭 이름이 바뀌어도
+#     (Claude Code 가 제목을 바꾸든, 사람이 '탭 이름 바꾸기' 를 하든) 그 탭이 닫히거나 터미널을 다시 켤 때까지 그대로다.
+#  2) 없거나 못 찾으면 이름이 같은 탭. Claude Code 는 탭 제목 앞에 상태 기호(✳ ◑ ⠂ 등)를 붙이므로 글자·숫자가
+#     나오기 전까지는 빼고 비교한다. Codex 는 '대화 제목 | 프로젝트' 로 붙이므로 '제목 | ' 로 시작해도 같은 탭으로 본다.
 _WT_SELECT_TAB = r'''
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $strip = { param($s) ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
 $want = & $strip $env:AGENTDECK_TAB_TITLE
+$wantId = $env:AGENTDECK_TAB_ID
 $appPid = [int]$env:AGENTDECK_APP_PID
 $A = [Windows.Automation.AutomationElement]
 $winCond = New-Object Windows.Automation.PropertyCondition($A::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
 $tabCond = New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem)
-foreach ($w in $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $winCond)) {
-  if ($appPid -and $w.Current.ProcessId -ne $appPid) { continue }
+$all = foreach ($w in $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $winCond)) {
   foreach ($t in $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)) {
-    $name = & $strip $t.Current.Name
-    if ($name -eq $want -or $name.StartsWith($want + ' | ')) {
-      if (-not $env:AGENTDECK_TAB_DRYRUN) { $t.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
-      $w.Current.NativeWindowHandle
-      exit 0
-    }
+    [pscustomobject]@{ W = $w; T = $t; Id = ($t.GetRuntimeId() -join '.') }
   }
 }
-exit 1
+$hit = $null
+if ($wantId) { $hit = $all | Where-Object { $_.Id -eq $wantId } | Select-Object -First 1 }
+if (-not $hit -and $want) {
+  $hit = $all | Where-Object {
+    $name = & $strip $_.T.Current.Name
+    (-not $appPid -or $_.W.Current.ProcessId -eq $appPid) -and ($name -eq $want -or $name.StartsWith($want + ' | '))
+  } | Select-Object -First 1
+}
+if (-not $hit) { exit 1 }
+if (-not $env:AGENTDECK_TAB_DRYRUN) { $hit.T.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+"$($hit.W.Current.NativeWindowHandle) $($hit.Id)"
+exit 0
 '''
 
 
-def select_terminal_tab(app_pid: int, title: str, dry_run: bool = False) -> int:
-    """Windows Terminal 에서 제목이 같은 탭을 고른다. 성공하면 그 창 핸들, 못 찾으면 0.
+def select_terminal_tab(app_pid: int, title: str, tab_id: str = "", dry_run: bool = False) -> tuple[int, str]:
+    """Windows Terminal 에서 탭을 고른다: 기억해 둔 탭번호(tab_id)가 있으면 그 탭, 없으면 제목이 같은 탭.
 
+    돌려줌: (창 핸들, 고른 탭의 탭번호). 못 찾으면 (0, "").
     dry_run: 찾기만 하고 탭은 바꾸지 않는다 (시험용).
     """
-    if not IS_WINDOWS or not title.strip():
-        return 0
-    env = {**os.environ, "AGENTDECK_TAB_TITLE": title, "AGENTDECK_APP_PID": str(app_pid or 0)}
+    if not IS_WINDOWS or not (title.strip() or tab_id):
+        return 0, ""
+    env = {**os.environ, "AGENTDECK_TAB_TITLE": title, "AGENTDECK_TAB_ID": tab_id,
+           "AGENTDECK_APP_PID": str(app_pid or 0)}
     if dry_run:
         env["AGENTDECK_TAB_DRYRUN"] = "1"
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WT_SELECT_TAB],
                            capture_output=True, text=True, timeout=15, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return int(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else 0
+        if r.returncode != 0 or not r.stdout.strip():
+            return 0, ""
+        hwnd, _, tid = r.stdout.strip().splitlines()[-1].partition(" ")
+        return int(hwnd), tid.strip()
     except Exception:
-        return 0
+        return 0, ""
 
 
-# 맨 앞 창이 Windows Terminal 이면 선택된 탭 이름을 한 줄씩 답하는 PowerShell (한 번 띄워 계속 쓴다).
-# 답: "-" = 맨 앞 창이 Windows Terminal 아님, "T:<탭 이름>" = 맨 앞 창의 선택된 탭
+# 맨 앞 창이 Windows Terminal 이면 선택된 탭을 한 줄씩 답하는 PowerShell (한 번 띄워 계속 쓴다).
+# 답: "-" = 맨 앞 창이 Windows Terminal 아님, "T:<탭번호>|<탭 이름>" = 맨 앞 창의 선택된 탭
 _WT_FG_LOOP = r'''
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -325,7 +338,9 @@ while ($true) {
     if ($w.Current.ClassName -eq 'CASCADIA_HOSTING_WINDOW_CLASS') {
       $out = 'T:'
       foreach ($t in $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)) {
-        if ($t.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) { $out = 'T:' + $t.Current.Name; break }
+        if ($t.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) {
+          $out = 'T:' + ($t.GetRuntimeId() -join '.') + '|' + $t.Current.Name; break
+        }
       }
     }
   } catch { $out = '-' }
@@ -419,14 +434,27 @@ class _ForegroundTab:
 _fg_tab: _ForegroundTab | None = None
 
 
-def foreground_terminal_tab(timeout: float = 3.0) -> str | None:
-    """맨 앞 창이 Windows Terminal 이면 선택된 탭 이름(상태 기호 포함 그대로), 아니면 None. Windows 전용."""
+def foreground_terminal_tab_info(timeout: float = 3.0) -> tuple[str, str] | None:
+    """맨 앞 창이 Windows Terminal 이면 선택된 탭의 (탭번호, 이름), 아니면 None. Windows 전용.
+
+    탭번호는 UIA RuntimeId ("42.x.y.z"): 이름이 바뀌어도 같은 탭이면 같다. 이름은 상태 기호 포함 그대로.
+    """
     global _fg_tab
     if not IS_WINDOWS:
         return None
     if _fg_tab is None:
         _fg_tab = _ForegroundTab()
-    return _fg_tab.query(timeout)
+    ans = _fg_tab.query(timeout)
+    if ans is None:
+        return None
+    tab_id, _, name = ans.partition("|")
+    return tab_id, name
+
+
+def foreground_terminal_tab(timeout: float = 3.0) -> str | None:
+    """맨 앞 창이 Windows Terminal 이면 선택된 탭 이름(상태 기호 포함 그대로), 아니면 None. Windows 전용."""
+    info = foreground_terminal_tab_info(timeout)
+    return info[1] if info else None
 
 
 def tab_matches(tab_name: str, title: str) -> bool:
