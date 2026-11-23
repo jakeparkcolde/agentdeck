@@ -179,6 +179,28 @@ def session_title(d: dict) -> str:
     return d.get("title") or (_codex_title(d.get("session", "")) if d.get("agent") == "codex" else "")
 
 
+def _claude_session_name(pid: int) -> str:
+    """Claude Code 의 세션 이름 (예: myproject-6e, ~/.claude/sessions/<pid>.json 의 name).
+    탭 이름이 대화 제목 대신 이 이름으로 바뀌어 있을 때가 있다."""
+    if not pid:
+        return ""
+    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    try:
+        with open(os.path.join(root, "sessions", f"{int(pid)}.json"), encoding="utf-8") as fp:
+            rec = json.load(fp)
+        return str(rec.get("name") or "") if int(rec.get("pid") or 0) == int(pid) else ""
+    except Exception:
+        return ""
+
+
+def session_titles(d: dict) -> list[str]:
+    """탭 이름 후보: 대화 제목, 그다음 Claude Code 세션 이름."""
+    out = [session_title(d)]
+    if d.get("agent") == "claude-code":
+        out.append(_claude_session_name(int(d.get("pid") or 0)))
+    return [t for t in dict.fromkeys(out) if t]
+
+
 # Windows Terminal: 세션 → 마지막으로 찾은 탭의 탭번호(UIA RuntimeId).
 # 처음엔 탭 이름(= 대화 제목)으로 찾고, 찾은 탭의 번호를 기억해 두면 그 뒤로 탭 이름이 바뀌어도(직접 이름 바꾸기,
 # ssh 등이 제목을 덮어씀) 그 탭으로 간다. 번호는 탭이 닫히거나 터미널을 다시 켜면 사라지고, 그때는 이름으로 다시 찾는다.
@@ -238,7 +260,7 @@ def _terminal_seen_terms() -> list[str]:
         key = _tab_key(term, d)
         if tab_id and _tab_ids.get(key) == tab_id:
             out.append(term)
-        elif tab and platform_compat.tab_matches(tab, session_title(d)):
+        elif tab and any(platform_compat.tab_matches(tab, t) for t in session_titles(d)):
             out.append(term)
             if tab_id:
                 _tab_ids[key] = tab_id
@@ -275,11 +297,11 @@ def _focus_windows(d: dict, term: str = "") -> bool:
         app_pid, app = _window_app(int(d["pid"]))
     if app in ("code", "cursor") and cwd and platform_compat.run_cli(app, cwd):
         return True
-    title, key = session_title(d), _tab_key(term, d)
+    titles, key = session_titles(d), _tab_key(term, d)
     known = _tab_ids.get(key, "")
     # Codex 는 작업을 백그라운드 프로세스가 해서 어느 창인지(app) 모를 때가 많다 → 제목으로 모든 터미널 창에서 찾는다
-    if (title or known) and app in ("terminal", ""):
-        hwnd, tab_id = platform_compat.select_terminal_tab(app_pid if app else 0, title, tab_id=known)
+    if (titles or known) and app in ("terminal", ""):
+        hwnd, tab_id = platform_compat.select_terminal_tab(app_pid if app else 0, titles, tab_id=known)
         if hwnd:
             if tab_id:
                 _tab_ids[key] = tab_id

@@ -180,7 +180,33 @@ class WindowsHookTest(unittest.TestCase):
                 mock.patch.object(pc, "activate_hwnd", return_value=True), \
                 mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1")) as sel:
             self.assertTrue(hook_agents.focus_session("local:a"))
-        sel.assert_called_once_with(0, "2026년 CTF 대회 조사", tab_id="")  # 터미널 Codex: 원래대로
+        sel.assert_called_once_with(0, ["2026년 CTF 대회 조사"], tab_id="")  # 터미널 Codex: 원래대로
+
+    def test_tab_found_by_claude_session_name(self):
+        """탭 이름이 대화 제목이 아니라 Claude Code 세션 이름(myproject-6e)일 때도 그 탭으로 (누르기 · 본 것 확인)."""
+        import hook_agents
+
+        root = Path(tempfile.mkdtemp())
+        (root / "sessions").mkdir()
+        (root / "sessions" / "11.json").write_text(json.dumps({"pid": 11, "name": "myproject-6e"}))
+        (root / "sessions" / "12.json").write_text(json.dumps({"pid": 99, "name": "남의 기록"}))  # pid 가 다르면 무시
+        d = {"platform": "win32", "agent": "claude-code", "title": "세션 이름 질문", "pid": 11,
+             "app": "terminal", "app_pid": 500, "_ssh": None}
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root)}):
+            self.assertEqual(hook_agents.session_titles(d), ["세션 이름 질문", "myproject-6e"])
+            self.assertEqual(hook_agents.session_titles({**d, "pid": 12}), ["세션 이름 질문"])
+            self.assertEqual(hook_agents.session_titles({**d, "agent": "codex"}), ["세션 이름 질문"])
+            with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                    mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                    mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                    mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1.4.7")) as sel:
+                self.assertTrue(hook_agents.focus_session("local:a"))
+                sel.assert_called_once_with(500, ["세션 이름 질문", "myproject-6e"], tab_id="")
+            with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                    mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                    mock.patch.object(pc, "IS_WINDOWS", True), \
+                    mock.patch.object(pc, "foreground_terminal_tab_info", return_value=("42.9", "myproject-6e")):
+                self.assertEqual(hook_agents.seen_terms(), ["local:a"])
 
     def test_window_app_uses_hook_rule(self):
         """대시보드의 _window_app 은 훅 파일의 규칙을 그대로 쓴다 (실제 프로세스: 이 테스트 프로세스)."""
@@ -311,10 +337,10 @@ class WindowsHookTest(unittest.TestCase):
                 mock.patch.object(pc, "activate_hwnd", return_value=True), \
                 mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1.4.7")) as sel:
             self.assertTrue(hook_agents.focus_session("local:a"))
-            sel.assert_called_with(500, "D200H 포팅", tab_id="")  # 처음: 이름으로
+            sel.assert_called_with(500, ["D200H 포팅"], tab_id="")  # 처음: 이름으로
             self.assertEqual(hook_agents._tab_ids, {"local:a@11": "42.1.4.7"})
             self.assertTrue(hook_agents.focus_session("local:a"))
-            sel.assert_called_with(500, "D200H 포팅", tab_id="42.1.4.7")  # 다음: 기억한 탭부터
+            sel.assert_called_with(500, ["D200H 포팅"], tab_id="42.1.4.7")  # 다음: 기억한 탭부터
             hook_agents._sessions.clear()
             hook_agents._prune_tab_ids()
             self.assertEqual(hook_agents._tab_ids, {})
@@ -346,6 +372,8 @@ class WindowsHookTest(unittest.TestCase):
     def test_select_tab_no_match_returns_zero(self):
         self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck"), (0, ""))
         self.assertEqual(pc.select_terminal_tab(0, "", tab_id="42.0.0.0", dry_run=True), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, ["no such zzz-1", "no such zzz-2"], dry_run=True), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, ["", " "]), (0, ""))  # 후보가 비면 PowerShell 을 띄우지 않는다
 
 
 if __name__ == "__main__":

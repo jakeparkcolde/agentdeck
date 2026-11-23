@@ -326,7 +326,7 @@ _WT_SELECT_TAB = r'''
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $strip = { param($s) ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
-$want = & $strip $env:AGENTDECK_TAB_TITLE
+$wants = @(($env:AGENTDECK_TAB_TITLE -split "`n") | ForEach-Object { & $strip $_ } | Where-Object { $_ })
 $wantId = $env:AGENTDECK_TAB_ID
 $appPid = [int]$env:AGENTDECK_APP_PID
 $A = [Windows.Automation.AutomationElement]
@@ -339,7 +339,8 @@ $all = foreach ($w in $A::RootElement.FindAll([Windows.Automation.TreeScope]::Ch
 }
 $hit = $null
 if ($wantId) { $hit = $all | Where-Object { $_.Id -eq $wantId } | Select-Object -First 1 }
-if (-not $hit -and $want) {
+foreach ($want in $wants) {  # 이름 후보를 앞에서부터 (대화 제목, 세션 이름 …)
+  if ($hit) { break }
   $hit = $all | Where-Object {
     $name = & $strip $_.T.Current.Name
     (-not $appPid -or $_.W.Current.ProcessId -eq $appPid) -and ($name -eq $want -or $name.StartsWith($want + ' | '))
@@ -352,13 +353,17 @@ exit 0
 '''
 
 
-def select_terminal_tab(app_pid: int, title: str, tab_id: str = "", dry_run: bool = False) -> tuple[int, str]:
+def select_terminal_tab(app_pid: int, title: str | list[str], tab_id: str = "",
+                        dry_run: bool = False) -> tuple[int, str]:
     """Windows Terminal 에서 탭을 고른다: 기억해 둔 탭번호(tab_id)가 있으면 그 탭, 없으면 제목이 같은 탭.
 
+    title: 탭 이름 후보 하나 또는 여럿 (앞의 것부터 찾는다).
     돌려줌: (창 핸들, 고른 탭의 탭번호). 못 찾으면 (0, "").
     dry_run: 찾기만 하고 탭은 바꾸지 않는다 (시험용).
     """
-    if not IS_WINDOWS or not (title.strip() or tab_id):
+    titles = [title] if isinstance(title, str) else list(title)
+    title = "\n".join(t.replace("\n", " ").strip() for t in titles if t and t.strip())
+    if not IS_WINDOWS or not (title or tab_id):
         return 0, ""
     env = {**os.environ, "AGENTDECK_TAB_TITLE": title, "AGENTDECK_TAB_ID": tab_id,
            "AGENTDECK_APP_PID": str(app_pid or 0)}
