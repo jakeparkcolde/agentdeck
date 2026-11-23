@@ -233,6 +233,30 @@ def find_app_window(exe: str) -> int:
     return found[0] if found else 0
 
 
+def herdr_app() -> str:
+    """Herdr 데스크톱 앱(herdr-app) 실행 파일. 앱이면서 명령줄 도구다 (ls · do …).
+
+    macOS: ~/.local/bin/herdr-app, Windows: %LOCALAPPDATA%\\Programs\\herdr-app\\herdr-app.exe (설치 스크립트 기본 위치).
+    거기 없으면 PATH 에서 찾는다.
+    """
+    if IS_WINDOWS:
+        path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-app", "herdr-app.exe")
+    else:
+        path = os.path.expanduser("~/.local/bin/herdr-app")
+    return path if os.path.exists(path) else (shutil.which("herdr-app") or path)
+
+
+def raise_herdr() -> bool:
+    """Herdr 창을 맨 앞으로 (없으면 연다). macOS 는 원래대로 open -a Herdr."""
+    if IS_WINDOWS:
+        return open_app(herdr_app(), "herdr-app.exe")
+    try:
+        subprocess.run(["open", "-a", "Herdr"], timeout=10)
+        return True
+    except Exception:
+        return False
+
+
 def open_app(target: str, focus: str = "", new: bool = False) -> bool:
     """앱 바로가기: 이미 켜져 있으면 그 창을 앞으로, 없으면 연다. new=True 면 늘 새로 연다.
 

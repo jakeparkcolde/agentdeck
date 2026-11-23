@@ -4,7 +4,8 @@ Herdr 없이도 VS Code·Cursor·iTerm·Ghostty·터미널 등 어디서 도는 
   - 이 맥: ~/.cache/d200/agents/*.json
   - 원격 맥(config hooks.hosts): SSH 로 같은 폴더를 읽는다
   - 프로세스가 끝난 세션(pid 없음)과 하루 넘게 갱신 없는 세션은 정리한다
-눌렀을 때 이동: 그 세션이 도는 앱(iTerm·Terminal 은 해당 탭, VS Code·Cursor 는 프로젝트 창, 그 외는 앱 활성화)
+눌렀을 때 이동: 그 세션이 도는 앱(iTerm·Terminal 은 해당 탭, VS Code·Cursor 는 프로젝트 창,
+Herdr 는 그 에이전트, 그 외는 앱 활성화)
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import socket
 import subprocess
 
 import platform_compat
+import remote_herdr
 from remote_herdr import StudioState, Workspace
 
 AGENTS_DIR = "~/.cache/d200/agents"
@@ -111,6 +113,8 @@ def focus_session(term: str) -> bool:
         return False
     if d.get("_ssh") is not None:
         return False  # 다른 맥에서 도는 세션: 이 맥에서 창을 띄울 수 없음
+    if d.get("herdr_terminal"):  # Herdr 안의 세션: Herdr 창에서 그 에이전트를 보여 준다 (macOS · Windows 같음)
+        return remote_herdr.focus_terminal(d["herdr_terminal"])
     if d.get("platform") == "win32":
         return _focus_windows(d, term)
     bundle, tty, cwd = d.get("bundle", ""), d.get("tty", ""), d.get("cwd", "")
