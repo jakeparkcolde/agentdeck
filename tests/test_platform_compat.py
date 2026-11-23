@@ -160,6 +160,37 @@ class WindowsHookTest(unittest.TestCase):
         sel.assert_not_called()
         act.assert_called_once_with(12)
 
+    def test_focus_finds_app_at_press_time_when_record_has_none(self):
+        """기록에 앱이 비어 있으면 누를 때 에이전트 pid 에서 다시 찾는다. 못 찾으면 지금처럼 탭 제목으로."""
+        import hook_agents
+
+        d = {"platform": "win32", "agent": "codex", "title": "2026년 CTF 대회 조사", "pid": 10,
+             "app": "", "app_pid": 0, "_ssh": None}
+        with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                mock.patch.object(hook_agents, "_window_app", return_value=(12, "chatgpt")) as wa, \
+                mock.patch.object(pc, "select_terminal_tab") as sel, \
+                mock.patch.object(pc, "activate_pid", return_value=True) as act:
+            self.assertTrue(hook_agents.focus_session("local:a"))
+        wa.assert_called_once_with(10)
+        sel.assert_not_called()
+        act.assert_called_once_with(12)
+        with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(hook_agents, "_window_app", return_value=(0, "")), \
+                mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1")) as sel:
+            self.assertTrue(hook_agents.focus_session("local:a"))
+        sel.assert_called_once_with(0, "2026년 CTF 대회 조사", tab_id="")  # 터미널 Codex: 원래대로
+
+    def test_window_app_uses_hook_rule(self):
+        """대시보드의 _window_app 은 훅 파일의 규칙을 그대로 쓴다 (실제 프로세스: 이 테스트 프로세스)."""
+        import hook_agents
+
+        app_pid, app = hook_agents._window_app(os.getpid())
+        self.assertIsInstance(app_pid, int)
+        self.assertIsInstance(app, str)
+        self.assertEqual(hook_agents._window_app(0x7FFFFFF0), (0, ""))  # 없는 프로세스
+
     def test_hook_writes_windows_record(self):
         home = tempfile.mkdtemp()
         env = {**os.environ, "HOME": home, "USERPROFILE": home}
