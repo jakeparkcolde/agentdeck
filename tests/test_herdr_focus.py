@@ -72,6 +72,58 @@ class FocusTest(unittest.TestCase):
         do.assert_not_called()
 
 
+class SeenTest(unittest.TestCase):
+    """Herdr 창에서 본 세션은 덱에서도 확인한 것으로 친다 (깜빡임 끄기)."""
+
+    def test_seen_in_herdr_uses_seen_label(self):
+        import remote_herdr
+
+        cases = [
+            ({"state": "live", "turn": 2, "labels": {"herdr.seen": "2"}}, True),   # 마지막 완료를 봄
+            ({"state": "live", "turn": 3, "labels": {"herdr.seen": "2"}}, False),  # 새 완료는 아직 안 봄
+            ({"state": "live", "turn": 1, "labels": {}}, False),                    # 한 번도 안 봄
+            ({"state": "finished", "turn": 1, "labels": {"herdr.seen": "1"}}, False),
+            (None, False),                                                          # hc 없음 · 오류
+        ]
+        for got, want in cases:
+            with mock.patch.object(remote_herdr, "_json", return_value=got):
+                self.assertEqual(remote_herdr.seen_in_herdr("t2"), want, got)
+
+    def test_focused_terminal_only_when_herdr_in_front(self):
+        import remote_herdr
+
+        with mock.patch.object(pc, "foreground_exe", return_value="windowsterminal.exe"), \
+                mock.patch.object(remote_herdr, "_json") as js:
+            self.assertEqual(remote_herdr.focused_terminal(), "")
+        js.assert_not_called()  # Herdr 가 맨 앞이 아니면 묻지도 않는다
+        with mock.patch.object(pc, "foreground_exe", return_value="herdr-app.exe"), \
+                mock.patch.object(remote_herdr, "_json", return_value={"agent": "t3", "space": "sp1"}):
+            self.assertEqual(remote_herdr.focused_terminal(), "t3")
+
+    def test_seen_terms_herdr(self):
+        import hook_agents
+        import remote_herdr
+
+        sessions = {
+            "local:done": {"platform": "win32", "status": "done", "herdr_terminal": "t2", "_ssh": None, "title": "같은 제목"},
+            "local:ask": {"platform": "win32", "status": "blocked", "herdr_terminal": "t3", "_ssh": None},
+            "local:wt": {"platform": "win32", "status": "done", "title": "같은 제목", "_ssh": None},
+            "studio:x": {"platform": "win32", "status": "done", "herdr_terminal": "t2", "_ssh": "studio"},
+        }
+        seen = {"t2": True, "t3": False}
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", return_value=("42.1", "같은 제목")), \
+                mock.patch.object(remote_herdr, "seen_in_herdr", side_effect=lambda t: seen[t]), \
+                mock.patch.object(remote_herdr, "focused_terminal", return_value=""):
+            # 본 완료(t2) + 맨 앞 Windows Terminal 탭(wt). 결정 필요(t3)는 지금 보고 있지 않으니 아님.
+            # Herdr 세션은 이름이 같은 Windows Terminal 탭으로 잘못 확인되지 않는다
+            self.assertEqual(sorted(hook_agents.seen_terms()), ["local:done", "local:wt"])
+            with mock.patch.object(remote_herdr, "focused_terminal", return_value="t3"):
+                self.assertIn("local:ask", hook_agents.seen_terms())  # 지금 Herdr 창에서 보고 있음
+
+
 class HerdrAppTest(unittest.TestCase):
     def test_herdr_app_default_location(self):
         tmp = Path(tempfile.mkdtemp())

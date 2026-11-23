@@ -198,19 +198,43 @@ def _prune_tab_ids() -> None:
 
 
 def seen_terms() -> list[str]:
-    """Windows: 지금 맨 앞에 있는 Windows Terminal 탭에서 도는 세션들 (보고 있으니 알림을 확인한 것으로 친다).
+    """Windows: 사람이 이미 본 세션들 (덱에서 누른 것처럼 알림을 확인한 것으로 친다).
 
-    기억해 둔 탭번호가 같으면 이름이 달라도 그 탭, 아니면 이름이 같은 탭 (이때 탭번호를 새로 기억)."""
+    - Windows Terminal: 맨 앞 탭에서 도는 세션
+    - Herdr: 맨 앞 Herdr 창에서 보고 있는 에이전트, 또는 Herdr 창에서 이미 본 완료
+    """
     if not platform_compat.IS_WINDOWS:
         return []
+    out = _herdr_seen_terms()
+    return out + [t for t in _terminal_seen_terms() if t not in out]
+
+
+def _herdr_seen_terms() -> list[str]:
+    local = [(term, d) for term, d in list(_sessions.items())
+             if d.get("_ssh") is None and d.get("herdr_terminal")]
+    if not local:
+        return []
+    focused = remote_herdr.focused_terminal()
+    out = []
+    for term, d in local:
+        t = d["herdr_terminal"]
+        if (focused and t == focused) or (d.get("status") == "done" and remote_herdr.seen_in_herdr(t)):
+            out.append(term)  # 완료는 Herdr 창에서 본 기록으로도 (결정 필요는 지금 보고 있을 때만)
+    return out
+
+
+def _terminal_seen_terms() -> list[str]:
+    """맨 앞에 있는 Windows Terminal 탭에서 도는 세션들.
+
+    기억해 둔 탭번호가 같으면 이름이 달라도 그 탭, 아니면 이름이 같은 탭 (이때 탭번호를 새로 기억)."""
     info = platform_compat.foreground_terminal_tab_info()
     if not info:
         return []
     tab_id, tab = info
     out = []
     for term, d in list(_sessions.items()):
-        if d.get("_ssh") is not None or d.get("platform") != "win32":
-            continue
+        if d.get("_ssh") is not None or d.get("platform") != "win32" or d.get("herdr_terminal"):
+            continue  # Herdr 세션은 _herdr_seen_terms 가 본다
         key = _tab_key(term, d)
         if tab_id and _tab_ids.get(key) == tab_id:
             out.append(term)

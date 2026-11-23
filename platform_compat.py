@@ -196,6 +196,39 @@ def activate_pid(pid: int) -> bool:
     return activate_hwnd(found[0]) if found else False
 
 
+def _image_name(pid: int) -> str:
+    """Windows: 프로세스 실행 파일 이름 (소문자, 예: herdr-app.exe). 모르면 ""."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
+        return buf.value.rsplit("\\", 1)[-1].lower() if ok else ""
+    finally:
+        kernel32.CloseHandle(h)
+
+
+def foreground_exe() -> str:
+    """Windows: 맨 앞 창의 실행 파일 이름 (소문자). 다른 OS 나 모르면 ""."""
+    if not IS_WINDOWS:
+        return ""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return ""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _image_name(pid.value)
+
+
 def find_app_window(exe: str) -> int:
     """Windows: 실행 파일 이름(예: WindowsTerminal.exe)이 같은 보이는 창 중 맨 위 것의 핸들. 없으면 0."""
     if not IS_WINDOWS or not exe:
@@ -203,20 +236,9 @@ def find_app_window(exe: str) -> int:
     import ctypes
     from ctypes import wintypes
 
-    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
     want = exe.lower()
     found: list[int] = []
-
-    def image_name(pid: int) -> str:
-        h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return ""
-        try:
-            buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-            ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
-            return buf.value.rsplit("\\", 1)[-1].lower() if ok else ""
-        finally:
-            kernel32.CloseHandle(h)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def each(hwnd, _):  # EnumWindows 는 위에 있는 창부터 돌려준다
@@ -224,7 +246,7 @@ def find_app_window(exe: str) -> int:
             return True
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if image_name(pid.value) == want:
+        if _image_name(pid.value) == want:
             found.append(hwnd)
             return False
         return True
@@ -244,6 +266,16 @@ def herdr_app() -> str:
     else:
         path = os.path.expanduser("~/.local/bin/herdr-app")
     return path if os.path.exists(path) else (shutil.which("herdr-app") or path)
+
+
+def herdr_core() -> str:
+    """herdr-core 명령줄 도구(hc). macOS: ~/.local/bin/hc, Windows: %LOCALAPPDATA%\\Programs\\herdr-core\\hc.exe.
+    거기 없으면 PATH 에서 찾는다."""
+    if IS_WINDOWS:
+        path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-core", "hc.exe")
+    else:
+        path = os.path.expanduser("~/.local/bin/hc")
+    return path if os.path.exists(path) else (shutil.which("hc") or path)
 
 
 def raise_herdr() -> bool:

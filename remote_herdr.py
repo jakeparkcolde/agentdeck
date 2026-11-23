@@ -222,6 +222,37 @@ def tower_split(ws: Workspace) -> tuple[list[Member], Workspace]:
     return panes, rest
 
 
+HC = platform_compat.herdr_core()  # herdr-core 명령줄 (hc)
+
+
+def _json(cmd: list[str]) -> dict | None:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def focused_terminal() -> str:
+    """Herdr 창이 맨 앞이면 그 창에서 보고 있는 에이전트 주소(t7), 아니면 "". (Windows: 맨 앞 창 확인)"""
+    if platform_compat.foreground_exe() != "herdr-app.exe":
+        return ""
+    return str((_json([HERDR_APP, "status"]) or {}).get("agent") or "")
+
+
+def seen_in_herdr(terminal: str) -> bool:
+    """Herdr 창에서 이미 본 완료인지. Herdr 는 본 turn 을 herdr.seen 라벨에 적고, turn 이 그보다 크면 '완료',
+    아니면 '대기' 로 보여 준다 (그래서 Herdr 창에서 보면 완료 표시가 꺼진다)."""
+    d = _json([HC, "get", terminal, "--json"])
+    if not d or d.get("state") != "live":
+        return False
+    try:
+        return int((d.get("labels") or {}).get("herdr.seen", -1)) >= int(d.get("turn") or 0)
+    except (TypeError, ValueError):
+        return False
+
+
 def _do(*args: str) -> bool:
     try:
         r = subprocess.run([HERDR_APP, "do", *args], capture_output=True, text=True, timeout=10,
