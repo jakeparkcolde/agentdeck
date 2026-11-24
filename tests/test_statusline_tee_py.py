@@ -13,7 +13,18 @@ sys.path.insert(0, str(ROOT / "hooks"))
 
 import statusline_tee  # noqa: E402
 
-from test_usage_claude import LOCAL_STATUS, NEWER_STATUS  # noqa: E402  같은 입력으로 bash 판과 비교
+# bash 판 시험(tests/test_usage_claude.py)과 같은 입력
+LOCAL_STATUS = {
+    "rate_limits": {
+        "seven_day": {"used_percentage": 31, "resets_at": "2030-01-06T00:00:00Z"},
+    },
+}
+NEWER_STATUS = {
+    "rate_limits": {
+        "five_hour": {"used_percentage": 22, "resets_at": "2030-01-01T04:00:00Z"},
+        "seven_day": {"used_percentage": 58, "resets_at": "2030-01-07T00:00:00Z"},
+    },
+}
 
 
 def run_tee(home: Path, snapshot: dict, *forward: str) -> subprocess.CompletedProcess:
