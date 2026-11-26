@@ -369,6 +369,56 @@ class WindowsHookTest(unittest.TestCase):
         self.assertTrue(helper.running)
         self.assertEqual(type(first), type(second))
 
+    def test_select_tab_uses_running_helper(self):
+        """탭 고르기도 떠 있는 도우미로: 누를 때마다 PowerShell 을 새로 띄우지 않는다 (예전엔 한 번에 1초 넘게)."""
+        self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck", dry_run=True), (0, ""))
+        proc = pc._fg_tab._proc
+        with mock.patch.object(pc.subprocess, "run") as one_shot:
+            t0 = time.perf_counter()
+            self.assertEqual(pc.select_terminal_tab(0, ["없는 탭 zzz", "no such zzz-2"], dry_run=True), (0, ""))
+            self.assertLess(time.perf_counter() - t0, 1.0)
+        one_shot.assert_not_called()
+        self.assertIs(pc._fg_tab._proc, proc, "helper process must be reused")
+        # 맨 앞 탭 읽기도 같은 도우미로 계속 된다
+        self.assertIn(type(pc.foreground_terminal_tab()), (str, type(None)))
+
+    def test_select_tab_falls_back_when_helper_fails(self):
+        """도우미가 답하지 못하면(멈춤·죽음) 예전처럼 PowerShell 을 한 번 띄워 고른다."""
+        helper = mock.Mock()
+        helper.select.return_value = None
+        done = subprocess.CompletedProcess([], 0, stdout="777 42.1.2\n", stderr="")
+        with mock.patch.object(pc, "_fg_tab", helper), \
+                mock.patch.object(pc.subprocess, "run", return_value=done) as one_shot:
+            self.assertEqual(pc.select_terminal_tab(5, ["제목", "myproject-6e"], tab_id="42.1"), (777, "42.1.2"))
+        helper.select.assert_called_once_with(["제목", "myproject-6e"], "42.1", 5, False)
+        env = one_shot.call_args.kwargs["env"]
+        self.assertEqual(env["AGENTDECK_TAB_TITLE"], "제목\nmyproject-6e")
+        self.assertEqual((env["AGENTDECK_TAB_ID"], env["AGENTDECK_APP_PID"]), ("42.1", "5"))
+
+    def test_helper_select_parses_answers(self):
+        """도우미 답: "S:<창> <탭번호>" = 찾음, "S:-" = 없음, 그 밖(답 없음) = None. 보내는 줄은 base64 JSON."""
+        import base64
+
+        helper = pc._ForegroundTab()
+        sent = []
+
+        def ask(answer):
+            def f(line, timeout):
+                sent.append(line)
+                return answer
+            return f
+
+        with mock.patch.object(helper, "_ask", ask("S:197268 42.1.4.7")):
+            self.assertEqual(helper.select(["✳ 한글 제목"], "", 0, True), (197268, "42.1.4.7"))
+        req = json.loads(base64.b64decode(sent[0][2:]).decode("utf-8"))
+        self.assertEqual(req, {"titles": ["✳ 한글 제목"], "tab_id": "", "app_pid": 0, "dry": True})
+        with mock.patch.object(helper, "_ask", ask("S:-")):
+            self.assertEqual(helper.select(["x"], "", 0, True), (0, ""))
+        with mock.patch.object(helper, "_ask", ask(None)):
+            self.assertIsNone(helper.select(["x"], "", 0, True))
+        with mock.patch.object(helper, "_ask", ask("T:42.1|old answer")):  # 다른 종류의 답
+            self.assertIsNone(helper.select(["x"], "", 0, True))
+
     def test_select_tab_no_match_returns_zero(self):
         self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck"), (0, ""))
         self.assertEqual(pc.select_terminal_tab(0, "", tab_id="42.0.0.0", dry_run=True), (0, ""))

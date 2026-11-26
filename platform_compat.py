@@ -14,6 +14,7 @@ macOS 에서는 원래 코드와 똑같이 동작하고, Windows · Linux 에서
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -322,33 +323,41 @@ def activate_hwnd(hwnd: int) -> bool:
 #     (Claude Code 가 제목을 바꾸든, 사람이 '탭 이름 바꾸기' 를 하든) 그 탭이 닫히거나 터미널을 다시 켤 때까지 그대로다.
 #  2) 없거나 못 찾으면 이름이 같은 탭. Claude Code 는 탭 제목 앞에 상태 기호(✳ ◑ ⠂ 등)를 붙이므로 글자·숫자가
 #     나오기 전까지는 빼고 비교한다. Codex 는 '대화 제목 | 프로젝트' 로 붙이므로 '제목 | ' 로 시작해도 같은 탭으로 본다.
-_WT_SELECT_TAB = r'''
-$ErrorActionPreference = 'Stop'
+#  한 번만 쓰는 스크립트(_WT_SELECT_TAB)와 계속 떠 있는 도우미(_WT_FG_LOOP)가 같은 함수를 쓴다.
+_WT_FIND_FN = r'''
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$strip = { param($s) ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
-$wants = @(($env:AGENTDECK_TAB_TITLE -split "`n") | ForEach-Object { & $strip $_ } | Where-Object { $_ })
-$wantId = $env:AGENTDECK_TAB_ID
-$appPid = [int]$env:AGENTDECK_APP_PID
 $A = [Windows.Automation.AutomationElement]
 $winCond = New-Object Windows.Automation.PropertyCondition($A::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
 $tabCond = New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem)
-$all = foreach ($w in $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $winCond)) {
-  foreach ($t in $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)) {
-    [pscustomobject]@{ W = $w; T = $t; Id = ($t.GetRuntimeId() -join '.') }
+$strip = { param($s) ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
+function Select-AgentDeckTab([string[]]$wants, [string]$wantId, [int]$appPid, [bool]$dry) {
+  $all = foreach ($w in $A::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $winCond)) {
+    foreach ($t in $w.FindAll([Windows.Automation.TreeScope]::Descendants, $tabCond)) {
+      [pscustomobject]@{ W = $w; T = $t; Id = ($t.GetRuntimeId() -join '.') }
+    }
   }
+  $hit = $null
+  if ($wantId) { $hit = $all | Where-Object { $_.Id -eq $wantId } | Select-Object -First 1 }
+  foreach ($want in $wants) {  # 이름 후보를 앞에서부터 (대화 제목, 세션 이름 …)
+    if ($hit) { break }
+    $hit = $all | Where-Object {
+      $name = & $strip $_.T.Current.Name
+      (-not $appPid -or $_.W.Current.ProcessId -eq $appPid) -and ($name -eq $want -or $name.StartsWith($want + ' | '))
+    } | Select-Object -First 1
+  }
+  if (-not $hit) { return $null }
+  if (-not $dry) { $hit.T.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+  return "$($hit.W.Current.NativeWindowHandle) $($hit.Id)"
 }
-$hit = $null
-if ($wantId) { $hit = $all | Where-Object { $_.Id -eq $wantId } | Select-Object -First 1 }
-foreach ($want in $wants) {  # 이름 후보를 앞에서부터 (대화 제목, 세션 이름 …)
-  if ($hit) { break }
-  $hit = $all | Where-Object {
-    $name = & $strip $_.T.Current.Name
-    (-not $appPid -or $_.W.Current.ProcessId -eq $appPid) -and ($name -eq $want -or $name.StartsWith($want + ' | '))
-  } | Select-Object -First 1
-}
-if (-not $hit) { exit 1 }
-if (-not $env:AGENTDECK_TAB_DRYRUN) { $hit.T.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
-"$($hit.W.Current.NativeWindowHandle) $($hit.Id)"
+'''
+
+_WT_SELECT_TAB = r'''
+$ErrorActionPreference = 'Stop'
+''' + _WT_FIND_FN + r'''
+$wants = @(($env:AGENTDECK_TAB_TITLE -split "`n") | ForEach-Object { & $strip $_ } | Where-Object { $_ })
+$r = Select-AgentDeckTab $wants $env:AGENTDECK_TAB_ID ([int]$env:AGENTDECK_APP_PID) ([bool]$env:AGENTDECK_TAB_DRYRUN)
+if (-not $r) { exit 1 }
+$r
 exit 0
 '''
 
@@ -361,10 +370,18 @@ def select_terminal_tab(app_pid: int, title: str | list[str], tab_id: str = "",
     돌려줌: (창 핸들, 고른 탭의 탭번호). 못 찾으면 (0, "").
     dry_run: 찾기만 하고 탭은 바꾸지 않는다 (시험용).
     """
+    global _fg_tab
     titles = [title] if isinstance(title, str) else list(title)
-    title = "\n".join(t.replace("\n", " ").strip() for t in titles if t and t.strip())
-    if not IS_WINDOWS or not (title or tab_id):
+    titles = [t.replace("\n", " ").strip() for t in titles if t and t.strip()]
+    if not IS_WINDOWS or not (titles or tab_id):
         return 0, ""
+    # 떠 있는 도우미에 묻는다 (수십 ms). 매번 PowerShell 을 새로 띄우면 누를 때마다 1초쯤, 처음엔 10초 넘게 걸렸다
+    if _fg_tab is None:
+        _fg_tab = _ForegroundTab()
+    got = _fg_tab.select(titles, tab_id, int(app_pid or 0), dry_run)
+    if got is not None:
+        return got
+    title = "\n".join(titles)  # 도우미가 답하지 못함: 예전처럼 한 번 띄워서
     env = {**os.environ, "AGENTDECK_TAB_TITLE": title, "AGENTDECK_TAB_ID": tab_id,
            "AGENTDECK_APP_PID": str(app_pid or 0)}
     if dry_run:
@@ -383,16 +400,28 @@ def select_terminal_tab(app_pid: int, title: str | list[str], tab_id: str = "",
 
 # 맨 앞 창이 Windows Terminal 이면 선택된 탭을 한 줄씩 답하는 PowerShell (한 번 띄워 계속 쓴다).
 # 답: "-" = 맨 앞 창이 Windows Terminal 아님, "T:<탭번호>|<탭 이름>" = 맨 앞 창의 선택된 탭
+#  탭 고르기도 이 도우미로: "s <base64(UTF-8 JSON)>" → "S:<창 핸들> <탭번호>" 또는 못 찾으면 "S:-"
+#  (JSON 은 titles · tab_id · app_pid · dry. 한글 제목이 콘솔 코드페이지에 깨지지 않게 base64 로 보낸다)
 _WT_FG_LOOP = r'''
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+''' + _WT_FIND_FN + r'''
 Add-Type -Namespace AgentDeck -Name Fg -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();'
-$A = [Windows.Automation.AutomationElement]
-$tabCond = New-Object Windows.Automation.PropertyCondition($A::ControlTypeProperty, [Windows.Automation.ControlType]::TabItem)
 while ($true) {
   $line = [Console]::In.ReadLine()
   if ($null -eq $line) { break }
+  if ($line.StartsWith('s ')) {
+    $out = 'S:-'
+    try {
+      $req = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Substring(2))) | ConvertFrom-Json
+      $wants = @($req.titles | ForEach-Object { & $strip $_ } | Where-Object { $_ })
+      $r = Select-AgentDeckTab $wants ([string]$req.tab_id) ([int]$req.app_pid) ([bool]$req.dry)
+      if ($r) { $out = 'S:' + $r }
+    } catch { $out = 'S:-' }
+    [Console]::Out.WriteLine($out)
+    [Console]::Out.Flush()
+    continue
+  }
   $out = '-'
   try {
     $w = $A::FromHandle([AgentDeck.Fg]::GetForegroundWindow())
@@ -412,13 +441,13 @@ while ($true) {
 
 
 class _ForegroundTab:
-    """_WT_FG_LOOP 를 한 번 띄워 두고 묻는다. 프로세스를 매번 만들지 않아서 한 번 묻는 데 수십 ms.
+    """_WT_FG_LOOP 를 한 번 띄워 두고 묻는다 (맨 앞 탭 읽기 · 탭 고르기). 프로세스를 매번 만들지 않아서 한 번에 수십 ms.
 
-    PowerShell 은 메모리를 80MB 넘게 쓰므로, idle_sec 동안 묻지 않으면(깜빡이는 칸이 없으면) 끄고
-    다음에 물을 때 다시 띄운다 (다시 띄우는 데 0.4초쯤).
+    PowerShell 은 메모리를 80MB 넘게 쓰므로, idle_sec 동안 묻지 않으면(깜빡이는 칸도 없고 누르지도 않으면) 끄고
+    다음에 물을 때 다시 띄운다 (다시 띄우는 데 1초쯤). 10분으로 둔 것은 한동안 쉬었다 눌러도 바로 가게.
     """
 
-    def __init__(self, idle_sec: float = 120) -> None:
+    def __init__(self, idle_sec: float = 600) -> None:
         import queue
         import threading
 
@@ -457,7 +486,8 @@ class _ForegroundTab:
 
         self._threading.Thread(target=reader, daemon=True).start()
 
-    def query(self, timeout: float) -> str | None:
+    def _ask(self, line: str, timeout: float) -> str | None:
+        """한 줄 보내고 한 줄 받는다. 도우미가 멈췄거나 죽었으면 None (다음에 새로 띄운다)."""
         import queue
 
         with self._lock:
@@ -467,16 +497,34 @@ class _ForegroundTab:
                     timeout = max(timeout, 15)  # 처음 띄울 때는 UI Automation 을 읽어 들이느라 느리다
                 while not self._q.empty():  # 시간 초과로 늦게 온 옛 답은 버린다
                     self._q.get_nowait()
-                self._proc.stdin.write("q\n")
+                self._proc.stdin.write(line + "\n")
                 self._proc.stdin.flush()
-                ans = self._q.get(timeout=timeout)
+                return self._q.get(timeout=timeout)
             except (OSError, ValueError, queue.Empty):
-                self.close()  # 멈췄거나 죽었다: 다음에 새로 띄운다
+                self.close()
                 return None
             finally:
                 self._last = time.monotonic()
                 self._arm_idle()
-        return ans[2:] if ans.startswith("T:") else None
+
+    def query(self, timeout: float) -> str | None:
+        """맨 앞 창의 선택된 탭 "탭번호|이름", 터미널이 아니면 None."""
+        ans = self._ask("q", timeout)
+        return ans[2:] if ans and ans.startswith("T:") else None
+
+    def select(self, titles: list[str], tab_id: str, app_pid: int, dry_run: bool,
+               timeout: float = 5.0) -> tuple[int, str] | None:
+        """탭 고르기. (창 핸들, 탭번호), 못 찾으면 (0, ""), 도우미가 답하지 못하면 None."""
+        import base64
+
+        req = json.dumps({"titles": titles, "tab_id": tab_id, "app_pid": app_pid, "dry": dry_run})
+        ans = self._ask("s " + base64.b64encode(req.encode("utf-8")).decode("ascii"), timeout)
+        if not ans or not ans.startswith("S:"):
+            return None
+        hwnd, _, tid = ans[2:].partition(" ")
+        if hwnd == "-" or not hwnd.isdigit():
+            return 0, ""
+        return int(hwnd), tid.strip()
 
     @property
     def running(self) -> bool:
