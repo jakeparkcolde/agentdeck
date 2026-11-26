@@ -147,6 +147,24 @@ class WindowsHookTest(unittest.TestCase):
             if start == 30:
                 self.assertEqual(asked, [], "known app must not enumerate windows")
 
+    def test_lineage_skips_codex_computer_use_notify(self):
+        """Codex 앱 업데이트가 notify 앞에 codex-computer-use.exe 를 끼워 넣어도(훅은 그 자식) 에이전트는 codex.exe.
+        computer-use 는 곧 끝나서, 그걸 에이전트로 적으면 대시보드가 끝난 세션으로 보고 기록을 지운다."""
+        sys.path.insert(0, str(ROOT / "hooks"))
+        import agent_hook
+
+        procs = {
+            5: (6, "codex-computer-use.exe"), 6: (10, "codex.exe"),
+            10: (11, "codex.exe"), 11: (12, "chatgpt.exe"), 12: (13, "chatgpt.exe"), 13: (14, "sihost.exe"),
+            14: (0, "svchost.exe"),
+            # 터미널 Codex: codex.exe → pwsh → Windows Terminal
+            7: (8, "codex-computer-use.exe"), 8: (9, "codex.exe"), 9: (32, "pwsh.exe"), 32: (0, "windowsterminal.exe"),
+        }
+        for start, want in {5: (6, "codex.exe", 12, "chatgpt"), 7: (8, "codex.exe", 32, "terminal")}.items():
+            with mock.patch.object(agent_hook, "_win_procs", return_value=procs), \
+                    mock.patch.object(agent_hook.os, "getppid", return_value=start):
+                self.assertEqual(agent_hook._win_lineage(window_pids=lambda: {12, 32}), want, start)
+
     def test_focus_unknown_app_raises_its_window(self):
         """모르는 앱(예: Codex 앱 chatgpt)의 세션: 탭 찾기 없이 그 앱 창을 앞으로."""
         import hook_agents
@@ -373,10 +391,8 @@ class WindowsHookTest(unittest.TestCase):
         """탭 고르기도 떠 있는 도우미로: 누를 때마다 PowerShell 을 새로 띄우지 않는다 (예전엔 한 번에 1초 넘게)."""
         self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck", dry_run=True), (0, ""))
         proc = pc._fg_tab._proc
-        with mock.patch.object(pc.subprocess, "run") as one_shot:
-            t0 = time.perf_counter()
+        with mock.patch.object(pc.subprocess, "run") as one_shot:  # (시간은 재지 않음: 보통 40ms 지만 부하 때 흔들린다)
             self.assertEqual(pc.select_terminal_tab(0, ["없는 탭 zzz", "no such zzz-2"], dry_run=True), (0, ""))
-            self.assertLess(time.perf_counter() - t0, 1.0)
         one_shot.assert_not_called()
         self.assertIs(pc._fg_tab._proc, proc, "helper process must be reused")
         # 맨 앞 탭 읽기도 같은 도우미로 계속 된다
