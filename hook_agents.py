@@ -17,9 +17,12 @@ import subprocess
 
 import platform_compat
 import remote_herdr
+from config import CFG
 from remote_herdr import StudioState, Workspace
 
 AGENTS_DIR = "~/.cache/d200/agents"
+# Windows: Herdr 안에서 도는데 훅 기록이 없는 에이전트도 덱에 올린다 (config "herdr_sessions": false 로 끔)
+HERDR_SESSIONS = platform_compat.IS_WINDOWS and CFG.get("herdr_sessions", True)
 STALE_SEC = 24 * 3600
 
 # 원격(또는 로컬)에서 실행: 살아 있는 세션만 JSON 목록으로 출력, 죽은 세션 파일은 삭제
@@ -83,8 +86,74 @@ def _scan(host: str | None) -> list[dict]:
     return items
 
 
+_herdr_pids: dict[str, tuple[float, int]] = {}  # Herdr 터미널 주소 → (확인한 시각, 에이전트 pid)
+_projects: dict[str, str] = {}  # 폴더 → 프로젝트 이름 (git 을 매번 부르지 않게)
+HERDR_PID_TTL = 60
+
+
+def _herdr_pid(addr: str) -> int:
+    import time
+
+    at, pid = _herdr_pids.get(addr, (0.0, 0))
+    if time.time() - at > HERDR_PID_TTL:
+        pid = remote_herdr.foreground_pid(addr)
+        _herdr_pids[addr] = (time.time(), pid)
+    return pid
+
+
+def _project_name(cwd: str, fallback: str) -> str:
+    """훅과 같은 규칙의 프로젝트 이름 (git 저장소 최상위 폴더). 훅 세션과 같은 칸에 묶이게."""
+    if cwd not in _projects:
+        mod = _hook()
+        try:
+            _projects[cwd] = (mod._project(cwd) if mod else "") or fallback
+        except Exception:
+            _projects[cwd] = fallback
+    return _projects[cwd]
+
+
+def _herdr_sessions(items: list[dict]) -> list[dict]:
+    """Herdr 안에서 도는데 훅 기록이 없는 에이전트를 세션으로 만든다 (Windows · config "herdr_sessions": false 로 끔).
+
+    훅을 달지 않은 에이전트나 훅을 설치하기 전에 켠 세션도 덱에 나오게 한다. 상태는 Herdr 가 아는 값을 쓴다.
+    훅 기록이 있는 세션은 그대로 둔다: 터미널 주소가 같거나, 주소를 못 적은 예전 기록이면 pid 가 같은 것
+    (이때는 그 기록에 주소를 채워서 누르면 Herdr 로 가게 한다).
+    """
+    if not HERDR_SESSIONS:
+        return []
+    local = [d for d in items if d.get("_ssh") is None]
+    known = {d.get("herdr_terminal") for d in local if d.get("herdr_terminal")}
+    by_pid = {int(d.get("pid") or 0): d for d in local if not d.get("herdr_terminal")}
+    out, live = [], set()
+    for t in remote_herdr.local_terminals():
+        addr, agent = t["address"], t.get("agent")
+        if agent not in remote_herdr.AGENTS:
+            continue  # 셸만 떠 있는 터미널
+        live.add(addr)
+        if addr in known:
+            continue
+        pid = _herdr_pid(addr)
+        if pid and pid in by_pid:
+            by_pid[pid]["herdr_terminal"] = addr
+            continue
+        cwd = t.get("cwd") or ""
+        space = (t.get("where") or "").split(" / ")[0].strip()
+        out.append({
+            "id": f"herdr-{addr}", "agent": agent, "session": addr, "status": t.get("status") or "idle",
+            "cwd": cwd, "project": _project_name(cwd, space or os.path.basename(cwd.rstrip("\\/")) or "?"),
+            "host": LOCAL_HOST, "pid": pid, "platform": "win32", "app": "herdr", "app_pid": 0,
+            "herdr_terminal": addr, "top": not t.get("name") and not t.get("parent"),
+            "started": 0, "_ssh": None, "_herdr_only": True,
+        })
+    for addr in [a for a in _herdr_pids if a not in live]:
+        _herdr_pids.pop(addr, None)
+    return out
+
+
 def state(hosts: list[str | None]) -> StudioState:
     items = [d for h in hosts for d in _scan(h)]
+    if None in hosts:
+        items += _herdr_sessions(items)
     groups: dict[str, Workspace] = {}
     _sessions.clear()
     for d in sorted(items, key=lambda x: x.get("started", 0)):
@@ -270,8 +339,8 @@ def _terminal_seen_terms() -> list[str]:
 _hook_mod = None
 
 
-def _window_app(pid: int) -> tuple[int, str]:
-    """Windows: 에이전트 pid 에서 위로 올라가 창을 가진 앱 (앱 pid, 종류). 훅과 같은 규칙 (hooks/agent_hook.py)."""
+def _hook():
+    """hooks/agent_hook.py 를 모듈로 (훅과 같은 규칙을 쓰려고). 못 읽으면 None."""
     global _hook_mod
     try:
         if _hook_mod is None:
@@ -282,7 +351,15 @@ def _window_app(pid: int) -> tuple[int, str]:
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             _hook_mod = mod
-        _, _, app_pid, app = _hook_mod._win_lineage(start=pid)
+    except Exception:
+        return None
+    return _hook_mod
+
+
+def _window_app(pid: int) -> tuple[int, str]:
+    """Windows: 에이전트 pid 에서 위로 올라가 창을 가진 앱 (앱 pid, 종류). 훅과 같은 규칙 (hooks/agent_hook.py)."""
+    try:
+        _, _, app_pid, app = _hook()._win_lineage(start=pid)
         return app_pid, app
     except Exception:
         return 0, ""

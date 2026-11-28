@@ -234,6 +234,23 @@ def _json(cmd: list[str]) -> dict | None:
         return None
 
 
+def local_terminals() -> list[dict]:
+    """이 컴퓨터의 herdr-core 가 돌리는 살아 있는 터미널들 (hc ls --json). herdr-core 가 없으면 []."""
+    if not os.path.exists(HC):
+        return []
+    d = _json([HC, "ls", "--json"]) or {}
+    return [t for t in d.get("terminals") or [] if t.get("state") == "live" and t.get("address")]
+
+
+def foreground_pid(terminal: str) -> int:
+    """그 터미널 맨 앞에서 도는 프로세스(에이전트)의 pid. 모르면 0."""
+    d = _json([HC, "get", terminal, "--json"]) or {}
+    try:
+        return int((d.get("foreground") or {}).get("pid") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def focused_terminal() -> str:
     """Herdr 창이 맨 앞이면 그 창에서 보고 있는 에이전트 주소(t7), 아니면 "". (Windows: 맨 앞 창 확인)"""
     if platform_compat.foreground_exe() != "herdr-app.exe":

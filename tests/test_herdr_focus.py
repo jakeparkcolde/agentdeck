@@ -124,6 +124,77 @@ class SeenTest(unittest.TestCase):
                 self.assertIn("local:ask", hook_agents.seen_terms())  # 지금 Herdr 창에서 보고 있음
 
 
+class HerdrSessionsTest(unittest.TestCase):
+    """훅 기록이 없는 Herdr 에이전트도 덱에 올린다."""
+
+    TERMS = [
+        {"address": "t2", "agent": "claude-code", "cwd": "C:\\work\\alpha", "status": "working", "where": "alpha / 1"},
+        {"address": "t3", "agent": "C:\\pwsh.exe", "cwd": "C:\\work\\beta", "where": "beta / 1"},  # 셸만
+        {"address": "t4", "agent": "codex", "cwd": "C:\\work\\beta", "status": "blocked", "where": "beta / 2"},
+        {"address": "t5", "agent": "claude-code", "cwd": "C:\\work\\gamma", "status": "done", "where": "gamma / 1"},
+        {"address": "t6", "agent": "claude-code", "cwd": "C:\\work\\gamma", "status": "working", "where": "gamma / 2",
+         "parent": "t5", "name": "worker"},
+    ]
+
+    def run_state(self, hook_items, pids=None, enabled=True):
+        import hook_agents
+        import remote_herdr
+
+        pids = pids or {}
+        with mock.patch.object(hook_agents, "HERDR_SESSIONS", enabled), \
+                mock.patch.object(hook_agents, "_scan", return_value=[dict(d, _ssh=None) for d in hook_items]), \
+                mock.patch.object(hook_agents, "_project_name", side_effect=lambda cwd, fb: fb), \
+                mock.patch.dict(hook_agents._herdr_pids, {}, clear=True), \
+                mock.patch.object(remote_herdr, "local_terminals", return_value=[dict(t) for t in self.TERMS]) as ls, \
+                mock.patch.object(remote_herdr, "foreground_pid", side_effect=lambda a: pids.get(a, 0)):
+            s = hook_agents.state([None])
+            return s, dict(hook_agents._sessions), ls
+
+    def test_adds_agents_without_hook_record(self):
+        s, sessions, _ = self.run_state([])
+        self.assertEqual(sorted(sessions), ["local:herdr-t2", "local:herdr-t4", "local:herdr-t5", "local:herdr-t6"])
+        by = {w.name: w for w in s.workspaces}
+        self.assertEqual((by["alpha"].working, by["beta"].attention, by["gamma"].done), (1, 1, 1))
+        self.assertEqual(by["gamma"].done_terms, ["local:herdr-t5"])  # 하위 작업자(t6)는 알림 없이 작업 중으로만
+        self.assertEqual(by["gamma"].working, 1)
+        self.assertEqual(sessions["local:herdr-t4"]["herdr_terminal"], "t4")  # 누르면 Herdr 의 그 에이전트로
+
+    def test_hook_record_wins(self):
+        """훅 기록이 있는 세션은 한 번만: 터미널 주소가 같거나, 주소 없는 예전 기록이면 pid 가 같은 것."""
+        hook = [
+            {"id": "claude-code-a", "agent": "claude-code", "status": "done", "project": "alpha", "pid": 100,
+             "herdr_terminal": "t2", "platform": "win32"},
+            {"id": "codex-b", "agent": "codex", "status": "working", "project": "beta", "pid": 400,
+             "herdr_terminal": "", "platform": "win32"},
+        ]
+        s, sessions, _ = self.run_state(hook, pids={"t4": 400, "t5": 500})
+        self.assertEqual(sorted(sessions), ["local:claude-code-a", "local:codex-b", "local:herdr-t5", "local:herdr-t6"])
+        self.assertEqual(sessions["local:codex-b"]["herdr_terminal"], "t4")  # 주소를 채워서 누르면 Herdr 로
+        by = {w.name: w for w in s.workspaces}
+        self.assertEqual((by["alpha"].done, by["alpha"].working), (1, 0))  # 상태는 훅 기록 것
+
+    def test_off_and_remote_only(self):
+        _, sessions, ls = self.run_state([], enabled=False)
+        self.assertEqual(sessions, {})
+        ls.assert_not_called()
+        import hook_agents
+        import remote_herdr
+
+        with mock.patch.object(hook_agents, "HERDR_SESSIONS", True), \
+                mock.patch.object(hook_agents, "_scan", return_value=[]), \
+                mock.patch.object(remote_herdr, "local_terminals") as ls2:
+            hook_agents.state(["studio"])  # 이 컴퓨터를 보지 않는 설정이면 Herdr 도 읽지 않는다
+        ls2.assert_not_called()
+
+    def test_local_terminals_without_herdr_core(self):
+        import remote_herdr
+
+        with mock.patch.object(remote_herdr, "HC", str(Path(tempfile.mkdtemp()) / "hc.exe")), \
+                mock.patch.object(remote_herdr, "_json") as js:
+            self.assertEqual(remote_herdr.local_terminals(), [])
+        js.assert_not_called()
+
+
 class HerdrAppTest(unittest.TestCase):
     def test_herdr_app_default_location(self):
         tmp = Path(tempfile.mkdtemp())
