@@ -121,7 +121,8 @@ What differs on Windows:
 |---|---|
 | Fonts | Malgun Gothic · Segoe UI · Segoe UI Emoji |
 | Screen language (`"ui_lang": "auto"`) | Windows display language |
-| Pressing an agent tile | VS Code · Cursor open that project window; anything else (Windows Terminal, …) brings the session's app window to the front |
+| Pressing an agent tile | VS Code · Cursor open that project window; Windows Terminal switches to that session's tab; anything else brings the session's app window to the front |
+| Seen alerts | While you are looking at a blinking session's Windows Terminal tab, the blink stops as if you had pressed the tile (turn off with `"seen_ack": false`) |
 | Machines page | This PC's CPU · memory · disk (remote Macs over SSH as before) |
 | Pomodoro alert | Notification Center toast + sound |
 | Still macOS only | Sound effects, Herdr, presentation mode (slide keys · recording), Mole cleanup, opening the heatmap tab |

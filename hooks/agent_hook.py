@@ -258,6 +258,40 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
     }
 
 
+def _ai_title(transcript: str) -> str:
+    """Claude Code 가 붙인 대화 제목 (transcript 의 마지막 ai-title). Windows Terminal 탭 이름과 같다.
+
+    transcript 는 수 MB 가 될 수 있어 끝부분만 읽는다 (ai-title 은 대화 중 자주 다시 기록된다).
+    """
+    try:
+        with open(transcript, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            fp.seek(max(0, fp.tell() - 512 * 1024))
+            tail = fp.read().decode("utf-8", "replace")
+        for line in reversed(tail.splitlines()):
+            if '"ai-title"' in line:
+                return str(json.loads(line).get("aiTitle") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _codex_title(thread_id: str) -> str:
+    """Codex 대화 제목: ~/.codex/session_index.jsonl 의 thread_name (Windows Terminal 탭 이름은 '제목 | 프로젝트')."""
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
+    try:
+        with open(path, encoding="utf-8") as fp:
+            lines = fp.readlines()
+        for line in reversed(lines):  # 같은 대화가 여러 번 기록되면 마지막이 최신
+            if thread_id in line:
+                d = json.loads(line)
+                if d.get("id") == thread_id:
+                    return str(d.get("thread_name") or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _codex_has_rollout(thread_id: str) -> bool:
     """Codex 가 대화 기록(rollout)을 남긴 대화인지. 내부 보조 대화(제목 생성 등)는 기록이 없고 탭도 없다."""
     import glob
@@ -286,6 +320,10 @@ def claude() -> None:
         return
     rec = _base("claude-code", session, d.get("cwd") or os.getcwd())
     rec.update(status=status, event=ev)
+    if IS_WINDOWS and d.get("transcript_path"):
+        title = _ai_title(d["transcript_path"])
+        if title:  # 없으면 예전 값을 유지 (_write 가 이전 기록과 합친다)
+            rec["title"] = title  # 눌렀을 때 Windows Terminal 의 같은 이름 탭으로 이동
     _write(rec)
 
 
@@ -306,6 +344,10 @@ def codex(argv: list[str]) -> None:
         session = d.get("thread-id") or d.get("turn-id") or "unknown"
         rec = _base("codex", session, d.get("cwd") or os.getcwd())
         rec.update(status="done", event="agent-turn-complete")
+        if IS_WINDOWS and d.get("thread-id"):
+            title = _codex_title(d["thread-id"])
+            if title:
+                rec["title"] = title  # 눌렀을 때 Windows Terminal 의 그 탭으로
         _write(rec)
     if forward[:-1]:  # 기존 연동(예: Computer Use) 그대로 실행
         try:

@@ -148,31 +148,65 @@ class WindowsHookTest(unittest.TestCase):
                 self.assertEqual(asked, [], "known app must not enumerate windows")
 
     def test_focus_unknown_app_raises_its_window(self):
-        """모르는 앱(예: Codex 앱 chatgpt)의 세션: 그 앱 창을 앞으로."""
+        """모르는 앱(예: Codex 앱 chatgpt)의 세션: 탭 찾기 없이 그 앱 창을 앞으로."""
         import hook_agents
 
-        d = {"platform": "win32", "agent": "codex", "pid": 10, "app": "chatgpt", "app_pid": 12, "_ssh": None}
+        d = {"platform": "win32", "agent": "codex", "title": "2026년 CTF 대회 조사", "pid": 10,
+             "app": "chatgpt", "app_pid": 12, "_ssh": None}
         with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
-                mock.patch.object(hook_agents, "_window_app") as wa, \
+                mock.patch.object(pc, "select_terminal_tab") as sel, \
                 mock.patch.object(pc, "activate_pid", return_value=True) as act:
             self.assertTrue(hook_agents.focus_session("local:a"))
-        wa.assert_not_called()  # 기록에 앱이 있으면 다시 찾지 않는다
+        sel.assert_not_called()
         act.assert_called_once_with(12)
 
     def test_focus_finds_app_at_press_time_when_record_has_none(self):
-        """기록에 앱이 비어 있으면 누를 때 에이전트 pid 에서 다시 찾는다. 못 찾으면 지금처럼 (앞으로 올 창 없음)."""
+        """기록에 앱이 비어 있으면 누를 때 에이전트 pid 에서 다시 찾는다. 못 찾으면 지금처럼 탭 제목으로."""
         import hook_agents
 
-        d = {"platform": "win32", "agent": "codex", "pid": 10, "app": "", "app_pid": 0, "_ssh": None}
+        d = {"platform": "win32", "agent": "codex", "title": "2026년 CTF 대회 조사", "pid": 10,
+             "app": "", "app_pid": 0, "_ssh": None}
         with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
                 mock.patch.object(hook_agents, "_window_app", return_value=(12, "chatgpt")) as wa, \
+                mock.patch.object(pc, "select_terminal_tab") as sel, \
                 mock.patch.object(pc, "activate_pid", return_value=True) as act:
             self.assertTrue(hook_agents.focus_session("local:a"))
         wa.assert_called_once_with(10)
+        sel.assert_not_called()
         act.assert_called_once_with(12)
         with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
-                mock.patch.object(hook_agents, "_window_app", return_value=(0, "")):
-            self.assertFalse(hook_agents.focus_session("local:a"))
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(hook_agents, "_window_app", return_value=(0, "")), \
+                mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1")) as sel:
+            self.assertTrue(hook_agents.focus_session("local:a"))
+        sel.assert_called_once_with(0, ["2026년 CTF 대회 조사"], tab_id="")  # 터미널 Codex: 원래대로
+
+    def test_tab_found_by_claude_session_name(self):
+        """탭 이름이 대화 제목이 아니라 Claude Code 세션 이름(myproject-6e)일 때도 그 탭으로 (누르기 · 본 것 확인)."""
+        import hook_agents
+
+        root = Path(tempfile.mkdtemp())
+        (root / "sessions").mkdir()
+        (root / "sessions" / "11.json").write_text(json.dumps({"pid": 11, "name": "myproject-6e"}))
+        (root / "sessions" / "12.json").write_text(json.dumps({"pid": 99, "name": "남의 기록"}))  # pid 가 다르면 무시
+        d = {"platform": "win32", "agent": "claude-code", "title": "세션 이름 질문", "pid": 11,
+             "app": "terminal", "app_pid": 500, "_ssh": None}
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(root)}):
+            self.assertEqual(hook_agents.session_titles(d), ["세션 이름 질문", "myproject-6e"])
+            self.assertEqual(hook_agents.session_titles({**d, "pid": 12}), ["세션 이름 질문"])
+            self.assertEqual(hook_agents.session_titles({**d, "agent": "codex"}), ["세션 이름 질문"])
+            with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                    mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                    mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                    mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1.4.7")) as sel:
+                self.assertTrue(hook_agents.focus_session("local:a"))
+                sel.assert_called_once_with(500, ["세션 이름 질문", "myproject-6e"], tab_id="")
+            with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                    mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                    mock.patch.object(pc, "IS_WINDOWS", True), \
+                    mock.patch.object(pc, "foreground_terminal_tab_info", return_value=("42.9", "myproject-6e")):
+                self.assertEqual(hook_agents.seen_terms(), ["local:a"])
 
     def test_window_app_uses_hook_rule(self):
         """대시보드의 _window_app 은 훅 파일의 규칙을 그대로 쓴다 (실제 프로세스: 이 테스트 프로세스)."""
@@ -198,23 +232,196 @@ class WindowsHookTest(unittest.TestCase):
         self.assertEqual(rec["project"], agent_hook._project(str(ROOT)))  # git worktree 면 원래 저장소 이름
         self.assertTrue(pc.pid_alive(rec["pid"]), "recorded pid must outlive the hook (not the shell)")
 
-    def test_codex_aux_thread_without_rollout_is_skipped(self):
-        """Codex: 기록(rollout)이 없는 내부 보조 대화(제목 생성 등)는 덱에 올리지 않는다."""
+    def test_hook_records_ai_title_for_tab_matching(self):
+        """transcript 의 마지막 ai-title 을 기록한다 (Windows Terminal 탭 이름과 같다)."""
+        home = Path(tempfile.mkdtemp())
+        transcript = home / "t.jsonl"
+        lines = [{"type": "ai-title", "aiTitle": "옛 제목"}, {"type": "user", "message": "x" * 1000},
+                 {"type": "ai-title", "aiTitle": "D200H 포팅"}, {"type": "assistant"}]
+        transcript.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines), encoding="utf-8")
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+        payload = json.dumps({"hook_event_name": "Stop", "session_id": "t2", "cwd": str(ROOT),
+                              "transcript_path": str(transcript)})
+        subprocess.run(pc.python_cmd() + [str(ROOT / "hooks" / "agent_hook.py"), "claude"], input=payload,
+                       text=True, env=env, timeout=30, encoding="utf-8")
+        rec = json.loads((home / ".cache" / "d200" / "agents" / "claude-code-t2.json").read_text())
+        self.assertEqual(rec["title"], "D200H 포팅")
+        self.assertEqual(rec["status"], "done")
+
+    def test_hook_records_codex_thread_name(self):
+        """Codex: notify 의 thread-id 로 session_index.jsonl 의 thread_name 을 찾아 기록한다."""
         home = Path(tempfile.mkdtemp())
         codex_home = home / ".codex"
+        codex_home.mkdir()
+        (codex_home / "session_index.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+            {"id": "th-1", "thread_name": "옛 이름"}, {"id": "th-2", "thread_name": "다른 대화"},
+            {"id": "th-1", "thread_name": "demo 구현 및 검증 진행"}]), encoding="utf-8")
         day = codex_home / "sessions" / "2026" / "11" / "21"
         day.mkdir(parents=True)
         (day / "rollout-2026-11-21T23-19-50-th-1.jsonl").write_text("{}")  # th-1 만 기록이 있는 진짜 대화
         env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(codex_home)}
         agents = home / ".cache" / "d200" / "agents"
-        for tid in ("th-1", "th-aux"):
+        for tid in ("th-1", "th-aux"):  # th-aux: 기록 없는 내부 보조 대화
             payload = json.dumps({"type": "agent-turn-complete", "thread-id": tid, "cwd": str(ROOT)})
             subprocess.run(pc.python_cmd() + [str(ROOT / "hooks" / "agent_hook.py"), "codex", payload],
                            env=env, timeout=30)
         rec = json.loads((agents / "codex-th-1.json").read_text())
+        self.assertEqual(rec["title"], "demo 구현 및 검증 진행")
         self.assertEqual(rec["status"], "done")
-        self.assertEqual(rec["platform"], "win32")
         self.assertFalse((agents / "codex-th-aux.json").exists(), "aux thread without rollout must be skipped")
+
+    def test_codex_title_resolved_at_press_time(self):
+        """새 대화는 알림보다 제목이 늦게 기록된다 → 누를 때 dashboard 가 다시 찾는다."""
+        import hook_agents
+
+        codex_home = Path(tempfile.mkdtemp())
+        (codex_home / "session_index.jsonl").write_text(
+            json.dumps({"id": "th-9", "thread_name": "Calculate 1+1"}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+            self.assertEqual(hook_agents._codex_title("th-9"), "Calculate 1+1")
+            self.assertEqual(hook_agents._codex_title("nope"), "")
+
+    def test_tab_matches(self):
+        self.assertTrue(pc.tab_matches("◐ jakeparkcolde-agentdeck D200H 포팅", "jakeparkcolde-agentdeck D200H 포팅"))
+        self.assertTrue(pc.tab_matches("demo 구현 및 검증 진행 | demo", "demo 구현 및 검증 진행"))  # Codex
+        self.assertFalse(pc.tab_matches("demo 구현", "demo"))  # 앞부분만 같으면 다른 탭
+        self.assertFalse(pc.tab_matches("PowerShell", ""))
+
+    def test_seen_terms_picks_sessions_of_foreground_tab(self):
+        """맨 앞 Windows Terminal 탭에서 도는 세션만 '본 것' 으로 고른다."""
+        import hook_agents
+
+        sessions = {
+            "local:claude-code-a": {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "_ssh": None},
+            "local:claude-code-b": {"platform": "win32", "agent": "claude-code", "title": "다른 작업", "_ssh": None},
+            "studio:claude-code-c": {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "_ssh": "studio"},
+        }
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", return_value=("42.1.4.7", "✳ D200H 포팅")):
+            self.assertEqual(hook_agents.seen_terms(), ["local:claude-code-a"])
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", return_value=None):  # 맨 앞이 터미널이 아님
+            self.assertEqual(hook_agents.seen_terms(), [])
+
+    def test_seen_terms_follows_renamed_tab(self):
+        """이름으로 한 번 찾은 탭은 탭번호를 기억해서, 탭 이름이 바뀐 뒤에도 같은 탭으로 본다."""
+        import hook_agents
+
+        sessions = {"local:a": {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "pid": 11, "_ssh": None}}
+        fg = mock.Mock(return_value=("42.1.4.7", "✳ D200H 포팅"))
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "foreground_terminal_tab_info", fg):
+            self.assertEqual(hook_agents.seen_terms(), ["local:a"])  # 이름으로 찾고 기억
+            fg.return_value = ("42.1.4.7", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), ["local:a"])  # 이름이 달라도 같은 탭
+            fg.return_value = ("42.1.4.9", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), [])  # 다른 탭
+            # 같은 세션을 다른 탭에서 resume (새 pid): 옛 탭번호는 쓰지 않는다
+            hook_agents._sessions["local:a"] = {**sessions["local:a"], "pid": 12}
+            fg.return_value = ("42.1.4.7", "내가 바꾼 이름")
+            self.assertEqual(hook_agents.seen_terms(), [])
+
+    def test_focus_uses_and_learns_tab_id(self):
+        """칸을 누르면 기억한 탭번호를 넘기고, 고른 탭의 번호를 새로 기억한다. 끝난 세션의 번호는 버린다."""
+        import hook_agents
+
+        d = {"platform": "win32", "agent": "claude-code", "title": "D200H 포팅", "pid": 11,
+             "app": "terminal", "app_pid": 500, "_ssh": None}
+        with mock.patch.dict(hook_agents._sessions, {"local:a": d}, clear=True), \
+                mock.patch.dict(hook_agents._tab_ids, {}, clear=True), \
+                mock.patch.object(pc, "activate_hwnd", return_value=True), \
+                mock.patch.object(pc, "select_terminal_tab", return_value=(77, "42.1.4.7")) as sel:
+            self.assertTrue(hook_agents.focus_session("local:a"))
+            sel.assert_called_with(500, ["D200H 포팅"], tab_id="")  # 처음: 이름으로
+            self.assertEqual(hook_agents._tab_ids, {"local:a@11": "42.1.4.7"})
+            self.assertTrue(hook_agents.focus_session("local:a"))
+            sel.assert_called_with(500, ["D200H 포팅"], tab_id="42.1.4.7")  # 다음: 기억한 탭부터
+            hook_agents._sessions.clear()
+            hook_agents._prune_tab_ids()
+            self.assertEqual(hook_agents._tab_ids, {})
+
+    def test_foreground_tab_helper_is_reused(self):
+        """맨 앞 탭 읽기: PowerShell 을 한 번 띄워 계속 쓴다 (두 번째부터 빠르다)."""
+        first = pc.foreground_terminal_tab(timeout=20)
+        proc = pc._fg_tab._proc
+        t0 = time.perf_counter()
+        second = pc.foreground_terminal_tab()
+        self.assertIs(pc._fg_tab._proc, proc, "helper process must be reused")
+        self.assertLess(time.perf_counter() - t0, 1.0)
+        self.assertEqual(type(first), type(second))
+
+    def test_foreground_tab_helper_closes_when_idle(self):
+        """한동안 묻지 않으면 PowerShell 도우미를 끄고(메모리), 다시 물으면 새로 띄운다."""
+        helper = pc._ForegroundTab(idle_sec=1)
+        self.addCleanup(helper.close)
+        first = helper.query(timeout=20)
+        self.assertTrue(helper.running)
+        pid = helper._proc.pid
+        time.sleep(3)
+        self.assertFalse(helper.running, "helper should be closed after idle")
+        self.assertFalse(pc.pid_alive(pid), "helper process should be gone")
+        second = helper.query(timeout=20)  # 다시 물으면 새로 띄운다
+        self.assertTrue(helper.running)
+        self.assertEqual(type(first), type(second))
+
+    def test_select_tab_uses_running_helper(self):
+        """탭 고르기도 떠 있는 도우미로: 누를 때마다 PowerShell 을 새로 띄우지 않는다 (예전엔 한 번에 1초 넘게)."""
+        self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck", dry_run=True), (0, ""))
+        proc = pc._fg_tab._proc
+        with mock.patch.object(pc.subprocess, "run") as one_shot:  # (시간은 재지 않음: 보통 40ms 지만 부하 때 흔들린다)
+            self.assertEqual(pc.select_terminal_tab(0, ["없는 탭 zzz", "no such zzz-2"], dry_run=True), (0, ""))
+        one_shot.assert_not_called()
+        self.assertIs(pc._fg_tab._proc, proc, "helper process must be reused")
+        # 맨 앞 탭 읽기도 같은 도우미로 계속 된다
+        self.assertIn(type(pc.foreground_terminal_tab()), (str, type(None)))
+
+    def test_select_tab_falls_back_when_helper_fails(self):
+        """도우미가 답하지 못하면(멈춤·죽음) 예전처럼 PowerShell 을 한 번 띄워 고른다."""
+        helper = mock.Mock()
+        helper.select.return_value = None
+        done = subprocess.CompletedProcess([], 0, stdout="777 42.1.2\n", stderr="")
+        with mock.patch.object(pc, "_fg_tab", helper), \
+                mock.patch.object(pc.subprocess, "run", return_value=done) as one_shot:
+            self.assertEqual(pc.select_terminal_tab(5, ["제목", "myproject-6e"], tab_id="42.1"), (777, "42.1.2"))
+        helper.select.assert_called_once_with(["제목", "myproject-6e"], "42.1", 5, False)
+        env = one_shot.call_args.kwargs["env"]
+        self.assertEqual(env["AGENTDECK_TAB_TITLE"], "제목\nmyproject-6e")
+        self.assertEqual((env["AGENTDECK_TAB_ID"], env["AGENTDECK_APP_PID"]), ("42.1", "5"))
+
+    def test_helper_select_parses_answers(self):
+        """도우미 답: "S:<창> <탭번호>" = 찾음, "S:-" = 없음, 그 밖(답 없음) = None. 보내는 줄은 base64 JSON."""
+        import base64
+
+        helper = pc._ForegroundTab()
+        sent = []
+
+        def ask(answer):
+            def f(line, timeout):
+                sent.append(line)
+                return answer
+            return f
+
+        with mock.patch.object(helper, "_ask", ask("S:197268 42.1.4.7")):
+            self.assertEqual(helper.select(["✳ 한글 제목"], "", 0, True), (197268, "42.1.4.7"))
+        req = json.loads(base64.b64decode(sent[0][2:]).decode("utf-8"))
+        self.assertEqual(req, {"titles": ["✳ 한글 제목"], "tab_id": "", "app_pid": 0, "dry": True})
+        with mock.patch.object(helper, "_ask", ask("S:-")):
+            self.assertEqual(helper.select(["x"], "", 0, True), (0, ""))
+        with mock.patch.object(helper, "_ask", ask(None)):
+            self.assertIsNone(helper.select(["x"], "", 0, True))
+        with mock.patch.object(helper, "_ask", ask("T:42.1|old answer")):  # 다른 종류의 답
+            self.assertIsNone(helper.select(["x"], "", 0, True))
+
+    def test_select_tab_no_match_returns_zero(self):
+        self.assertEqual(pc.select_terminal_tab(0, "no such tab zzz-agentdeck"), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, "", tab_id="42.0.0.0", dry_run=True), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, ["no such zzz-1", "no such zzz-2"], dry_run=True), (0, ""))
+        self.assertEqual(pc.select_terminal_tab(0, ["", " "]), (0, ""))  # 후보가 비면 PowerShell 을 띄우지 않는다
 
 
 if __name__ == "__main__":
