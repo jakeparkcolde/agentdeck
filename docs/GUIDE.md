@@ -121,7 +121,8 @@ Windows에서 달라지는 점:
 |---|---|
 | 글꼴 | 맑은 고딕 · Segoe UI · Segoe UI Emoji |
 | 화면 언어 (`"ui_lang": "auto"`) | Windows 표시 언어 |
-| 작업 현황 칸 누르기 | VS Code · Cursor는 프로젝트 창, Herdr는 해당 에이전트, 그 밖은 세션의 앱 창을 앞으로 |
+| 작업 현황 칸 누르기 | VS Code · Cursor는 프로젝트 창, Herdr는 해당 에이전트, Windows Terminal은 해당 세션의 탭, 그 밖은 세션의 앱 창을 앞으로 |
+| 본 알림 확인 | 깜빡이는 세션의 Windows Terminal 탭을 맨 앞에서 보고 있으면 덱에서 누른 것처럼 깜빡임이 멈춰요 (`"seen_ack": false`로 끔) |
 | 머신 페이지 | 이 PC의 CPU · 메모리 · 디스크 (원격 맥은 지금처럼 SSH) |
 | 뽀모도로 알림 | 알림 센터 토스트 + 알림음 |
 | 아직 맥에서만 | 효과음, 발표 모드(슬라이드 넘기기 · 녹음), Mole 정리, 히트맵 탭 열기 |
