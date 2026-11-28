@@ -147,6 +147,24 @@ class WindowsHookTest(unittest.TestCase):
             if start == 30:
                 self.assertEqual(asked, [], "known app must not enumerate windows")
 
+    def test_lineage_skips_codex_computer_use_notify(self):
+        """Codex 앱 업데이트가 notify 앞에 codex-computer-use.exe 를 끼워 넣어도(훅은 그 자식) 에이전트는 codex.exe.
+        computer-use 는 곧 끝나서, 그걸 에이전트로 적으면 대시보드가 끝난 세션으로 보고 기록을 지운다."""
+        sys.path.insert(0, str(ROOT / "hooks"))
+        import agent_hook
+
+        procs = {
+            5: (6, "codex-computer-use.exe"), 6: (10, "codex.exe"),
+            10: (11, "codex.exe"), 11: (12, "chatgpt.exe"), 12: (13, "chatgpt.exe"), 13: (14, "sihost.exe"),
+            14: (0, "svchost.exe"),
+            # 터미널 Codex: codex.exe → pwsh → Windows Terminal
+            7: (8, "codex-computer-use.exe"), 8: (9, "codex.exe"), 9: (32, "pwsh.exe"), 32: (0, "windowsterminal.exe"),
+        }
+        for start, want in {5: (6, "codex.exe", 12, "chatgpt"), 7: (8, "codex.exe", 32, "terminal")}.items():
+            with mock.patch.object(agent_hook, "_win_procs", return_value=procs), \
+                    mock.patch.object(agent_hook.os, "getppid", return_value=start):
+                self.assertEqual(agent_hook._win_lineage(window_pids=lambda: {12, 32}), want, start)
+
     def test_focus_unknown_app_raises_its_window(self):
         """모르는 앱(예: Codex 앱 chatgpt)의 세션: 그 앱 창을 앞으로."""
         import hook_agents
