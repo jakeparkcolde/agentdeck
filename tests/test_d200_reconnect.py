@@ -103,6 +103,25 @@ class ReconnectTest(unittest.TestCase):
         self.addCleanup(deck.close)
         return deck
 
+    def test_late_keepalive_is_logged(self):
+        """keepalive 가 간격의 2배 넘게 벌어지면(프로세스가 밀림) 로그에 남긴다. 제때면 남기지 않는다."""
+        deck = self.make()
+        deck.profile = d200.load_profile({"model": "d200h", "keepalive": "buttons", "keepalive_sec": 5})
+        # 시작, 그 뒤로 한 바퀴에 두 번씩 읽는다: 제때, 제때, 6.8초 늦음, 제때
+        clock = iter([0.0, 5.1, 5.1, 10.2, 10.2, 22.0, 22.0, 27.0, 27.0])
+        waits = iter([False, False, False, False, True])
+        me, real = threading.get_ident(), time.monotonic
+        # 이 스레드에서만 가짜 시계 (장치의 다른 스레드도 시계를 읽는다)
+        with mock.patch.object(d200.time, "monotonic",
+                               side_effect=lambda: next(clock) if threading.get_ident() == me else real()), \
+                mock.patch.object(deck._stop, "wait", side_effect=lambda _t: next(waits)), \
+                mock.patch.object(deck, "_resend_buttons"), \
+                mock.patch.object(d200, "_log") as log:
+            deck._last_write = 0.0
+            deck._keepalive_loop()
+        self.assertEqual(log.call_count, 1)
+        self.assertIn("7", log.call_args.args[0])
+
     def test_no_device_without_reconnect_raises(self):
         self.hub.unplug()
         with self.assertRaises(RuntimeError):
