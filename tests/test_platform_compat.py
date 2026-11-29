@@ -54,6 +54,23 @@ class SystemTest(unittest.TestCase):
         if pc.IS_MAC:
             self.assertEqual(pc.python_cmd(), ["python3"])
 
+    def test_ensure_normal_priority(self):
+        """작업 스케줄러처럼 '보통보다 낮음'으로 뜬 프로세스는 '보통'으로 올리고, 이미 보통이면 건드리지 않는다."""
+        if not pc.IS_WINDOWS:
+            self.assertFalse(pc.ensure_normal_priority())  # macOS · Linux 는 아무 일도 하지 않는다
+            return
+        code = ("import ctypes, sys; sys.path.insert(0, sys.argv[1]); import platform_compat as pc; "
+                "k = ctypes.windll.kernel32; k.GetCurrentProcess.restype = ctypes.c_void_p; "
+                "k.GetPriorityClass.argtypes = [ctypes.c_void_p]; cls = lambda: k.GetPriorityClass(k.GetCurrentProcess()); "
+                "a = cls(); r = pc.ensure_normal_priority(); print(a, r, cls(), pc.ensure_normal_priority())")
+        for flag, before in ((subprocess.BELOW_NORMAL_PRIORITY_CLASS, 0x4000), (subprocess.IDLE_PRIORITY_CLASS, 0x40)):
+            r = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, timeout=30,
+                               creationflags=flag)
+            self.assertEqual(r.stdout.split(), [str(before), "True", str(0x20), "False"], r.stderr)
+        r = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, text=True, timeout=30,
+                           creationflags=subprocess.NORMAL_PRIORITY_CLASS)
+        self.assertEqual(r.stdout.split(), [str(0x20), "False", str(0x20), "False"], r.stderr)  # 보통이면 그대로
+
     def test_pid_alive(self):
         self.assertTrue(pc.pid_alive(os.getpid()))
         p = subprocess.Popen([sys.executable, "-c", "pass"])
