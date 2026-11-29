@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -311,6 +312,25 @@ def _codex_has_rollout(thread_id: str) -> bool:
     return bool(glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{thread_id}.jsonl")))
 
 
+def _codex_parent(thread_id: str) -> str:
+    """Codex 하위 에이전트 대화면 그것을 띄운 대화의 id, 아니면 "".
+
+    하위 에이전트도 대화 기록(rollout)은 남기지만 탭은 없고 제목도 없다. 기록 첫 줄(session_meta)의
+    parent_thread_id 로 알아본다 (첫 줄은 지시문까지 들어 있어 길다 → 앞부분만 읽는다).
+    """
+    import glob
+
+    root = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions")
+    try:
+        path = glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{thread_id}.jsonl"))[0]
+        with open(path, "rb") as fp:
+            head = fp.read(8192).decode("utf-8", "replace")
+        m = re.search(r'"parent_thread_id"\s*:\s*"([^"]+)"', head.split("\n", 1)[0])
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
 def claude() -> None:
     try:
         d = json.load(sys.stdin)
@@ -359,6 +379,10 @@ def codex(argv: list[str]) -> None:
             title = _codex_title(d["thread-id"])
             if title:
                 rec["title"] = title  # 눌렀을 때 Windows Terminal 의 그 탭으로
+            parent = _codex_parent(d["thread-id"])
+            if parent:
+                # 하위 에이전트: 자기 탭이 없다. 알림(깜빡임)은 띄운 대화만 내고, 누르면 그 대화의 탭으로 간다
+                rec.update(parent=parent, top=False)
         _write(rec)
     if forward[:-1]:  # 기존 연동(예: Computer Use) 그대로 실행
         try:

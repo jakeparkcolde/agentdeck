@@ -314,7 +314,10 @@ def _codex_title(thread_id: str) -> str:
 
 def session_title(d: dict) -> str:
     """세션의 Windows Terminal 탭 제목 (Claude: 훅이 적은 ai-title, Codex: 없으면 session_index 에서)."""
-    return d.get("title") or (_codex_title(d.get("session", "")) if d.get("agent") == "codex" else "")
+    if d.get("title") or d.get("agent") != "codex":
+        return d.get("title") or ""
+    # Codex 하위 에이전트는 자기 탭이 없다 → 그것을 띄운 대화의 탭
+    return _codex_title(d.get("session", "")) or (_codex_title(d["parent"]) if d.get("parent") else "")
 
 
 def _claude_session_name(pid: int) -> str:
