@@ -150,6 +150,27 @@ def python_cmd() -> list[str]:
     return [exe.replace("\\", "/") if IS_WINDOWS else exe]
 
 
+def ensure_normal_priority() -> bool:
+    """Windows: 이 프로세스가 '보통보다 낮음' · '낮음' 우선순위로 떠 있으면 '보통'으로 올린다. 올렸으면 True.
+
+    작업 스케줄러는 작업을 기본으로 '보통보다 낮음'(작업 우선순위 7)으로 띄운다. 그러면 PC 가 바쁠 때 대시보드가
+    몇 초씩 밀려서 덱에 보내는 keepalive 가 늦고, 덱이 자기 로고 화면으로 돌아간다.
+    (실측: CPU 를 가득 쓰는 동안 1초 타이머가 '보통보다 낮음'에서는 최대 4.5초, '보통'에서는 0.1초 늦었다)
+    """
+    if not IS_WINDOWS:
+        return False
+    import ctypes
+
+    k = ctypes.windll.kernel32
+    k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.GetPriorityClass.argtypes = [ctypes.c_void_p]
+    k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    me = k.GetCurrentProcess()
+    if k.GetPriorityClass(me) not in (0x40, 0x4000):  # IDLE · BELOW_NORMAL 일 때만 (일부러 높인 건 그대로)
+        return False
+    return bool(k.SetPriorityClass(me, 0x20))  # NORMAL_PRIORITY_CLASS
+
+
 def pid_alive(pid: int) -> bool:
     """프로세스가 살아 있는지. 확인할 수 없으면 False (원래 hook_agents 동작과 같게).
 
