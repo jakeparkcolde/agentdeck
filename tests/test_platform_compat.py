@@ -288,6 +288,36 @@ class WindowsHookTest(unittest.TestCase):
         self.assertEqual(rec["status"], "done")
         self.assertFalse((agents / "codex-th-aux.json").exists(), "aux thread without rollout must be skipped")
 
+    def test_codex_subagent_thread_is_not_an_alert(self):
+        """Codex 하위 에이전트 대화(rollout 첫 줄에 parent_thread_id): 알림 없이(top=False), 누르면 띄운 대화의 탭."""
+        import hook_agents
+
+        home = Path(tempfile.mkdtemp())
+        codex_home = home / ".codex"
+        day = codex_home / "sessions" / "2026" / "11" / "29"
+        day.mkdir(parents=True)
+        (codex_home / "session_index.jsonl").write_text(
+            json.dumps({"id": "th-main", "thread_name": "메인 대화"}, ensure_ascii=False), encoding="utf-8")
+        meta = {"type": "session_meta", "payload": {"id": "th-sub", "parent_thread_id": "th-main",
+                                                    "base_instructions": {"text": "x" * 20000}}}
+        (day / "rollout-2026-11-29T01-29-27-th-sub.jsonl").write_text(json.dumps(meta) + "\n{}\n")
+        (day / "rollout-2026-11-29T01-23-07-th-main.jsonl").write_text(
+            json.dumps({"type": "session_meta", "payload": {"id": "th-main"}}) + "\n")
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home), "CODEX_HOME": str(codex_home)}
+        agents = home / ".cache" / "d200" / "agents"
+        for tid in ("th-main", "th-sub"):
+            payload = json.dumps({"type": "agent-turn-complete", "thread-id": tid, "cwd": str(ROOT)})
+            subprocess.run(pc.python_cmd() + [str(ROOT / "hooks" / "agent_hook.py"), "codex", payload],
+                           env=env, timeout=30)
+        main = json.loads((agents / "codex-th-main.json").read_text())
+        sub = json.loads((agents / "codex-th-sub.json").read_text())
+        self.assertTrue(main["top"])
+        self.assertNotIn("parent", main)
+        self.assertEqual((sub["top"], sub["parent"]), (False, "th-main"))
+        self.assertNotIn("title", sub)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}):
+            self.assertEqual(hook_agents.session_titles(sub), ["메인 대화"])
+
     def test_codex_title_resolved_at_press_time(self):
         """새 대화는 알림보다 제목이 늦게 기록된다 → 누를 때 dashboard 가 다시 찾는다."""
         import hook_agents
