@@ -37,7 +37,9 @@ if (-not (Test-Path $Pyw)) { throw "pythonw.exe not found in $Venv" }
 
 $Action = New-ScheduledTaskAction -Execute $Pyw -Argument "-X utf8 `"$Root\scripts\run_windows.py`"" -WorkingDirectory $Root
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $User
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+# -Priority 4 = 보통. 작업 스케줄러 기본값(7)은 '보통보다 낮음'이라, PC 가 바쁘면 대시보드가 밀려서
+# 덱에 보내는 keepalive 가 늦고 덱이 자기 로고 화면으로 돌아간다.
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -Priority 4 `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
 $Principal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal `
