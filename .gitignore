@@ -12,3 +12,6 @@ __pycache__/
 refs/
 .moai/
 .DS_Store
+
+# Local Orca connection diagnostic
+orca-worktrees-check.json
