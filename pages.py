@@ -3,7 +3,7 @@
 공통 하단 줄: [◀ 이전][페이지 n/N][다음 ▶] + 오른쪽 넓은 칸 시계
   - 버튼 10/12 로 페이지 넘김, 11 은 즉시 갱신(길게 누르면 밝기 등 추후 확장)
 
-페이지 1 · 요약      : LLM 당 한 칸(남은 % + 5H/주간 미니 게이지), 페이스, 추천, 스튜디오 요약
+페이지 1 · 요약      : LLM 당 한 칸(사용 % + 5H/주간 미니 게이지), 페이스, 추천, 스튜디오 요약
 페이지 2 · 한도 그리드 : 열=LLM, 1줄=5H, 2줄=주간 (2줄 구성)
 페이지 3 · 스튜디오    : Herdr 스튜디오 프로젝트/에이전트 현황
 """
@@ -143,6 +143,17 @@ def pct(x: float | None) -> str:
     return "-" if x is None else f"{x * 100:.0f}%"
 
 
+def used(remaining: float | None) -> float | None:
+    """남은 비율 -> 사용 비율 (화면 표시는 사용량 기준으로 통일)."""
+    return None if remaining is None else 1 - remaining
+
+
+def used_bars(m: LLM) -> list[tuple]:
+    """5H/주간 막대: 쓴 만큼 채우고, 색은 남은 양 기준."""
+    return [(label, used(lim.remaining) if lim else None, color_for(lim.remaining if lim else None))
+            for label, lim in (("5H", m.five), ("주간", m.week))]
+
+
 # ---------- 공통 ----------
 def nav(page: int, total: int, brightness: int, middle: tuple[str, str] | None = None) -> dict[int, Button]:
     """middle: (제목, 아래 줄) 로 가운데 버튼 문구를 바꿀 수 있다 (예: 히트맵 보기 전환)."""
@@ -169,14 +180,13 @@ def llm_tile(m: LLM, now: datetime | None = None) -> Button:
         return login_tile(m.name)
     b = m.binding()
     warn = warn_color(llm_forecast(m, now)) if now else None
-    bars = m.bars
-    if bars is None:
-        five = m.five.remaining if m.five else None
-        week = m.week.remaining if m.week else None
-        bars = [("5H", five, color_for(five)), ("주간", week, color_for(week))]
+    if m.bars is None:
+        bars = used_bars(m)
+    else:  # 따로 정한 막대(예: AGY 모델 그룹 3줄)도 사용량으로: 쓴 만큼 채우고, 색은 남은 양 기준 그대로
+        bars = [(bar[0], used(bar[1]), bar[2], pct(used(bar[1])), *bar[4:]) for bar in m.bars]
     return Button(
         header=m.name,
-        title="" if m.bars is not None else pct(b.remaining if b else None),
+        title="" if m.bars is not None else pct(used(b.remaining) if b else None),
         bg=WARN_TINT[warn] if warn else BG,
         accent=warn or m.color,
         bars=bars,
@@ -193,7 +203,7 @@ def page_summary(llms: list[LLM], studio: StudioState, now: datetime, blink_on: 
     ranked = sorted((m for m in llms if m.binding()), key=lambda m: m.binding().remaining, reverse=True)
     if ranked:
         best = ranked[0]
-        p[3] = Button(header="지금 쓰기 좋은", title=best.name.split()[0], sub=f"여유 {pct(best.binding().remaining)}",
+        p[3] = Button(header="지금 쓰기 좋은", title=best.name.split()[0], sub=f"사용 {pct(used(best.binding().remaining))}",
                       bg=BG, accent=best.color)
     else:
         p[3] = Button(bg=BG)
@@ -277,9 +287,9 @@ def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict
                 sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
                 if attr == "week" and m.week_note:
                     sub = f"{m.week_note} · {sub}"
-                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
+                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(used(lim.remaining)),
                                           sub=sub, bg=BG,
-                                          accent=m.color, ratio=lim.remaining), fc)
+                                          accent=m.color, ratio=used(lim.remaining)), fc)
                 p[idx].accent = m.color
     return p
 
