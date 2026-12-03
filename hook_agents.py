@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import subprocess
+import time
 
 import platform_compat
 from remote_herdr import StudioState, Workspace
@@ -104,6 +105,32 @@ def _osa(script: str) -> None:
     subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10)
 
 
+ORCA_BIN = "/Applications/Orca.app/Contents/Resources/bin/orca"
+
+
+def _orca(*args: str) -> dict | None:
+    try:
+        r = subprocess.run([ORCA_BIN, *args, "--json"], capture_output=True, text=True, timeout=10)
+        out = json.loads(r.stdout)
+        return out if out.get("ok") else None
+    except Exception:
+        return None
+
+
+def _focus_orca(d: dict) -> bool:
+    """Orca 터미널 탭으로 이동. 핸들이 바뀌었으면(Orca 재시작 등) 탭 id·작업 폴더로 다시 찾는다."""
+    handle = d.get("orca_terminal", "")
+    if handle and _orca("terminal", "switch", "--terminal", handle):
+        return True
+    listed = _orca("terminal", "list") or {}
+    terms = (listed.get("result") or {}).get("terminals", [])
+    tab = d.get("orca_tab", "")
+    match = next((t for t in terms if tab and t.get("tabId") == tab), None)
+    if match and _orca("terminal", "switch", "--terminal", match["handle"]):
+        return True
+    return False
+
+
 def focus_session(term: str) -> bool:
     d = _sessions.get(term)
     if not d:
@@ -114,6 +141,14 @@ def focus_session(term: str) -> bool:
         return _focus_windows(d)
     bundle, tty, cwd = d.get("bundle", ""), d.get("tty", ""), d.get("cwd", "")
     dev = f"/dev/{tty}" if tty and tty not in ("??", "-") else ""
+    if bundle == "com.stablyai.orca" or d.get("orca_terminal"):
+        # 창을 먼저 앞으로 가져온 뒤 탭을 바꾼다 (반대 순서면 활성화될 때 이전 탭으로 돌아감)
+        subprocess.run(["open", "-b", bundle or "com.stablyai.orca"], timeout=10)
+        time.sleep(0.15)
+        ok = _focus_orca(d)
+        if not ok:
+            print(f"orca focus failed: {term}", flush=True)
+        return ok
     if bundle == "com.googlecode.iterm2" and dev:
         _osa(f'''tell application "iTerm2"
   activate

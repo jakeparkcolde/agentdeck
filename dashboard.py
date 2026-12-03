@@ -845,7 +845,7 @@ class Dashboard:
         self.acked |= alert_keys(raw)
         self.set_studio(self.raw_studio)
         self.render()
-        self.pool.submit(focus, raw, step)
+        threading.Thread(target=focus, args=(raw, step), daemon=True).start()  # 느린 갱신 작업에 밀리지 않게 바로 실행
 
     def set_studio(self, raw: StudioState) -> None:
         """원본 상태 저장 + 이미 사라진 알림의 확인 기록 정리 + 확인한 알림 제외한 화면용 상태."""
@@ -1059,9 +1059,14 @@ class Dashboard:
                 if self.page == AQUA_PAGE:
                     if alert and self.saver_from is not None:
                         self.leave_aquarium(5 if self.pomo.state == "done" else 3)
+                    elif self.studio.working and self.saver_from is not None:  # 에이전트가 작업을 시작하면 원래 화면으로
+                        self.last_input = time.time()
+                        self.leave_aquarium()
                     continue
                 if self.page == GAME_PAGE and self.games.active:
                     continue  # 게임 중엔 화면보호기·주기 갱신 없음
+                if self.studio.working:  # 에이전트가 작업 중이면 사용 중으로 보고 대기 시간을 다시 센다
+                    self.last_input = time.time()
                 if self.saver_sec and not alert and not self.pres.active() \
                         and time.time() - self.last_input > self.saver_sec:  # 발표 중엔 화면보호기 없음
                     self.enter_aquarium(saver=True)
