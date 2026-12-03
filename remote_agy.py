@@ -17,6 +17,7 @@ import json
 import math
 import shlex
 import subprocess
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -170,15 +171,17 @@ def agy_quota() -> list[Bucket] | None:
     global login_needed, via_collector
     if not HOST:
         return None
-    state, buckets = _from_collector()
+    state, buckets = ("stale", None) if HOST == "local" else _from_collector()
     if state != "stale":
         via_collector, login_needed = True, state == "login"
         return buckets
     via_collector = False
     try:
+        command = ([sys.executable, "-"] if HOST == "local" else
+                   ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                    HOST, "python3", "-"])
         result = subprocess.run(
-            ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
-             HOST, "python3", "-"],
+            command,
             input=REMOTE, capture_output=True, text=True, timeout=90,
             check=True,
         )
@@ -277,7 +280,7 @@ def manage_collector(install: bool) -> bool:
     import time
     for _ in range(40):  # 첫 실행 결과 기다리기
         time.sleep(3)
-        state, buckets = _from_collector()
+        state, buckets = ("stale", None) if HOST == "local" else _from_collector()
         if state != "stale":
             msg = {"ok": t(f"설치했어요. 한도 {len(buckets or [])}개를 읽었어요.", f"Installed. Read {len(buckets or [])} limits."),
                    "login": t("설치했어요. 그 컴퓨터에서 agy 에 로그인해 주세요.", "Installed. Please sign in to agy on that computer."),
@@ -292,6 +295,8 @@ def login_command() -> str:
     """터미널에 넣을 명령: 안내 한 줄을 찍고 원격 agy 를 대화형으로 연다."""
     hint = t("agy 가 로그인 주소를 보여주면 브라우저로 로그인하고, 끝나면 agy 를 종료하세요. 덱은 곧 다시 읽어요.",
              "When agy shows a login URL, sign in with your browser, then quit agy. The deck will retry shortly.")
+    if HOST == "local":
+        return f"echo {shlex.quote(hint)}; {AGY_PATH} agy"
     return f"echo {shlex.quote(hint)}; ssh -t {shlex.quote(HOST)} {shlex.quote(AGY_PATH + ' agy')}"
 
 
