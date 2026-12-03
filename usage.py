@@ -57,6 +57,7 @@ class CodexUsage:
     primary: Window = field(default_factory=Window)
     secondary: Window = field(default_factory=Window)
     primary_window_min: int | None = None
+    secondary_window_min: int | None = None
     credits: str | None = None
     updated: datetime | None = None
 
@@ -261,6 +262,7 @@ def codex_usage(now: datetime | None = None) -> CodexUsage:
         c.primary = _window(rl.get("primary"), "used_percent", "resets_at")
         c.secondary = _window(rl.get("secondary"), "used_percent", "resets_at")
         c.primary_window_min = (rl.get("primary") or {}).get("window_minutes")
+        c.secondary_window_min = (rl.get("secondary") or {}).get("window_minutes")
         credits = rl.get("credits") or {}
         if credits.get("unlimited"):
             c.credits = "무제한"
@@ -308,7 +310,7 @@ def codex_live() -> CodexUsage | None:
     rl = d.get("rate_limit") or {}
     c = CodexUsage()
     c.primary, c.primary_window_min = win(rl.get("primary_window"))
-    c.secondary, _ = win(rl.get("secondary_window"))
+    c.secondary, c.secondary_window_min = win(rl.get("secondary_window"))
     c.updated = datetime.now(timezone.utc)
     credits = d.get("credits") or {}
     c.credits = "무제한" if credits.get("unlimited") else credits.get("balance")

@@ -230,7 +230,7 @@ WORDS: list[tuple[str, str]] = sorted([
     ("열었어요", "Opened"),
     ("녹음 파일이 없어요", "No recording file"), ("agentnote 로 올리는 중…", "uploading to agentnote…"), ("녹음 끝", "Stopped"),
     ("강의 노트", "Lecture notes"), ("올리기 못 함", "Upload failed"), ("남음 예상", "Unused"),
-    ("적정", "On track"), ("여유", "Ahead"), ("추천", "Best"), ("확인", "check"), ("취소", "Cancel"),
+    ("적정", "On track"), ("여유", "Ahead"), ("사용 ", "used "), ("추천", "Best"), ("확인", "check"), ("취소", "Cancel"),
     ("마다", " each"), ("초", "s"), ("없음", "none"), ("타이머", "Timer"), ("종료", "end"),
 ], key=lambda kv: -len(kv[0]))
 
