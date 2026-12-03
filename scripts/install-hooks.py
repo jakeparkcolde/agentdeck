@@ -3,7 +3,10 @@
 
   python3 scripts/install-hooks.py            # Claude Code 훅 설치
   python3 scripts/install-hooks.py --codex    # + Codex notify 연결 (기존 notify 는 이어서 실행되도록 감쌈)
-  python3 scripts/install-hooks.py --uninstall
+  python3 scripts/install-hooks.py --codex-hooks  # + Codex 라이프사이클 훅 (~/.codex/hooks.json: 시작·작업·권한·완료)
+  python3 scripts/install-hooks.py --gemini       # + Gemini CLI (~/.gemini/settings.json)
+  python3 scripts/install-hooks.py --antigravity  # + Antigravity (~/.gemini/config/hooks.json)
+  python3 scripts/install-hooks.py --uninstall    # 우리 훅만 제거 (위 파일들 포함, 다른 훅은 그대로)
   python3 scripts/install-hooks.py --settings /tmp/x.json   # 다른 설정 파일에 (시험용)
   python3 scripts/install-hooks.py --statusline-only        # Claude 한도 statusline 만 설치 (훅은 그대로)
 
@@ -157,6 +160,89 @@ def codex(install: bool) -> None:
           t("(기존:", "(previous:"), original or t("없음", "none"), ")")
 
 
+# ---------- Codex 라이프사이클 · Gemini CLI · Antigravity (JSON 훅 파일) ----------
+CODEX_HOOKS = os.path.expanduser("~/.codex/hooks.json")
+GEMINI_SETTINGS = os.path.expanduser("~/.gemini/settings.json")
+AGY_HOOKS = os.path.expanduser("~/.gemini/config/hooks.json")
+CODEX_EVENTS = {k: v for k, v in EVENTS.items() if k not in {"Notification", "StopFailure", "SessionEnd"}}
+CODEX_EVENTS["Interrupt"] = None
+GEMINI_EVENTS = {
+    "SessionStart": None, "SessionEnd": None, "BeforeAgent": None, "BeforeModel": None,
+    "BeforeTool": "*", "AfterTool": "*", "AfterAgent": None, "Notification": None,
+}
+
+
+def command(mode: str) -> str:
+    """한 줄 명령 (macOS · Linux). Windows 는 handler() 가 프로그램 + 인자로 적는다."""
+    return f'python3 "{HOOK}" {mode}' if PY == ["python3"] else f'"{PY[0]}" "{HOOK}" {mode}'
+
+
+def handler(mode: str, timeout: int = 5) -> dict:
+    if platform_compat.IS_WINDOWS:
+        return {"type": "command", "command": PY[0], "args": [HOOK, mode], "timeout": timeout}
+    return {"type": "command", "command": command(mode), "timeout": timeout}
+
+
+def is_our_handler(h: dict) -> bool:
+    return "agent_hook.py" in " ".join([h.get("command") or "", *map(str, h.get("args") or [])])
+
+
+def merge_hooks(data: dict, mode: str, events: dict, install: bool) -> dict:
+    """우리 핸들러만 빼고(다른 훅과 같은 묶음에 있어도) install 이면 이벤트마다 하나씩 다시 넣는다."""
+    hooks = data.setdefault("hooks", {})
+    for ev in list(hooks) + [e for e in events if install and e not in hooks]:
+        groups = []
+        for group in hooks.get(ev, []):
+            rest = [h for h in group.get("hooks", []) if not is_our_handler(h)]
+            if rest:
+                groups.append({**group, "hooks": rest})
+        if install and ev in events:
+            entry = {"hooks": [handler(mode, 5000 if mode == "gemini" else 5)]}  # Gemini CLI 는 밀리초
+            if events[ev]:
+                entry = {"matcher": events[ev], **entry}
+            groups.append(entry)
+        if groups:
+            hooks[ev] = groups
+        else:
+            hooks.pop(ev, None)
+    if not hooks:
+        data.pop("hooks")
+    return data
+
+
+def merge_antigravity(data: dict, install: bool) -> dict:
+    """Antigravity 훅 파일은 이름 붙은 묶음 단위: 우리 묶음(agentdeck-status)만 넣고 뺀다."""
+    if not install:
+        data.pop("agentdeck-status", None)
+        return data
+    h = handler("antigravity")
+    data["agentdeck-status"] = {
+        "SessionStart": [h], "PreInvocation": [h], "Stop": [h],
+        "PreToolUse": [{"matcher": "*", "hooks": [h]}],
+        "PostToolUse": [{"matcher": "*", "hooks": [h]}],
+    }
+    return data
+
+
+def json_hooks(path: str, mode: str, install: bool) -> None:
+    if not install and not os.path.exists(path):
+        return
+    data = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+    before = json.dumps(data, sort_keys=True)
+    if mode == "antigravity":
+        merge_antigravity(data, install)
+    else:
+        merge_hooks(data, mode, CODEX_EVENTS if mode == "codex-hook" else GEMINI_EVENTS, install)
+    if json.dumps(data, sort_keys=True) == before:
+        print(t("변경 없음", "No change"), path)
+        return
+    backup(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(data, fp, indent=2, ensure_ascii=False)
+    print(t("설치" if install else "제거", "Installed" if install else "Removed"), mode, path)
+
+
 if __name__ == "__main__":
     uninstall = "--uninstall" in sys.argv
     if "--statusline-only" in sys.argv:  # Claude 한도 statusline 만 (훅은 그대로)
@@ -167,3 +253,7 @@ if __name__ == "__main__":
         statusline(not uninstall)
     if "--codex" in sys.argv or uninstall:
         codex(not uninstall)
+    for flag, path, mode in (("--codex-hooks", CODEX_HOOKS, "codex-hook"), ("--gemini", GEMINI_SETTINGS, "gemini"),
+                             ("--antigravity", AGY_HOOKS, "antigravity")):
+        if flag in sys.argv or uninstall:
+            json_hooks(path, mode, not uninstall)

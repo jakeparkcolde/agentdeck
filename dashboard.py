@@ -804,7 +804,7 @@ class Dashboard:
 
     def on_studio_press(self, idx: int) -> None:
         tower = next((w for w in self.studio.workspaces if w.name == TOWER_SPACE), None)
-        if not tower:  # 리드 스페이스 없음(훅 방식): 10칸 모두 프로젝트
+        if not tower:  # 리드 스페이스 없음(훅 방식): 10칸 모두 세션
             row = self.studio_row()
             if idx < len(row):
                 self.focus_ws(row[idx])
