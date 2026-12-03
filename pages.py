@@ -473,10 +473,13 @@ def page_worktrees(items, armed_path: str | None, armed_action: str | None) -> d
 
     p: dict[int, Button] = {i: Button(bg=BG) for i in range(10)}
     if items is None:
-        p[0] = Button(header="워크트리", title="-", sub="스튜디오 연결 안 됨", bg=BG, accent=RED)
+        p[0] = Button(header="워크트리", title="-", sub="워크트리 조회 실패", bg=BG, accent=RED)
+    if items == []:
+        p[0] = Button(header="워크트리", title="없음", sub="별도 워크트리 없음", bg=BG, accent=DIM)
     for i, w in enumerate((items or [])[:10]):
         color = WT_COLORS.get(w.state, DIM)
-        info = f"변경 {w.dirty}" if w.dirty else f"앞섬 {w.ahead if w.ahead is not None else '?'}"
+        info = (f"변경 {w.dirty}" if w.source == "orca" or w.dirty
+                else f"앞섬 {w.ahead if w.ahead is not None else '?'}")
         # 맨 위: 프로젝트(저장소) 이름을 밝게 / 가운데: 상태 / 아래: 워크트리 이름 + 변경·앞선 커밋 수
         sub = f"{short_name(w.name, 14)} · {info}"
         if w.path == armed_path:  # 길게 한 번 누름: 확인 대기 (빨강)

@@ -658,6 +658,13 @@ class Dashboard:
         if idx >= len(items):
             return
         w = items[idx]
+        if w.source == "orca":
+            from orca_worktrees import activate
+            def open_orca():
+                if not activate(w.selector):
+                    self.toast("연결 안 됨", ["Orca 연결을 확인하세요"], "#f7768e")
+            self.pool.submit(open_orca)
+            return
         if held >= LONG_PRESS:  # 길게: Herdr 에서 열기 (짧게 = 정리, 한 번 더 누르면 실행)
             self.wt_armed = None
             tower = next((x for x in self.raw_studio.workspaces if x.name == TOWER_SPACE), None)
@@ -969,9 +976,14 @@ class Dashboard:
                     if self.wt_msg and time.time() < self.wt_msg[3]:
                         small = render_message(*self.wt_msg[:3])
                     else:
-                        small = render_message("워크트리", ["누르기 2번: 정리 가능 → 삭제",
-                                                         "누르기 2번: 그 외 → 총괄에 정리 요청",
-                                                         "길게: Herdr 에서 열기"])
+                        if (CFG.get("worktrees") or {}).get("source") == "orca":
+                            small = render_message("Orca 워크트리", ["누르면 Orca에서 열기",
+                                                                "별도로 만든 워크트리를 표시합니다",
+                                                                "정리는 Orca에서 진행하세요"])
+                        else:
+                            small = render_message("워크트리", ["누르기 2번: 정리 가능 → 삭제",
+                                                             "누르기 2번: 그 외 → 총괄에 정리 요청",
+                                                             "길게: Herdr 에서 열기"])
                 elif self.wt_msg and time.time() < self.wt_msg[3]:  # 알림(업데이트 등)이 있으면 잠깐 대신 표시
                     small = render_message(*self.wt_msg[:3])
                 else:
