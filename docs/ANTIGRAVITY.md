@@ -1,5 +1,8 @@
 # Antigravity(agy) 한도 / Antigravity quota
 
+
+로컬 맥의 agy를 사용하려면 `"agy": {"enabled": true, "host": "local"}`로 설정하세요. SSH나 원격 수집기 없이 로컬 CLI로 조회합니다. / For agy on this Mac, use `"agy": {"enabled": true, "host": "local"}`; queries run locally without SSH or a remote collector.
+
 ## 한국어
 
 agentdeck 은 agy 를 쓰는 컴퓨터에 SSH 로 접속해 공식 CLI 의 읽기 전용 명령으로 한도를 가져와요.
