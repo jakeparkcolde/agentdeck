@@ -70,6 +70,7 @@ Claude · Codex · agy의 **5시간 / 주간 남은 한도**(선택: Google Flow
 프로젝트별 에이전트 상태와 실행 수
 - 🟨 결정 필요 · 🟩 완료 → **깜빡임**, 누르면 그 창으로 이동
 - **VS Code, Cursor, iTerm, Ghostty, 터미널** 어디서 돌든 훅으로 수집
+- **Rex는 OSC 7501 표준 상태를 직접 수집**, 누르면 해당 세션·탭·pane으로 이동
 - [Herdr](https://herdr.dev) 사용자는 리드 pane 확대 같은 기능을 더 쓸 수 있어요
 
 <sub>→ [가이드: 에이전트 현황](docs/GUIDE.md#42-에이전트-작업-현황-3페이지)</sub>

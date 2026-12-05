@@ -70,6 +70,7 @@ A macOS dashboard that drives the Ulanzi D200 directly, without the vendor app
 Agent status and running count per project
 - 🟨 needs decision · 🟩 finished → **blinks**; press to jump to that window
 - Collected through hooks wherever agents run: **VS Code, Cursor, iTerm, Ghostty, Terminal**
+- Reads **Rex OSC 7501 status directly** and jumps to the exact session, tab and pane
 - [Herdr](https://herdr.dev) users get extras such as zooming lead panes
 
 <sub>→ [Guide: agents](docs/GUIDE.en.md#42-agent-activity-page-3)</sub>

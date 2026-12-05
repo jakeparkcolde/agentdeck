@@ -1,8 +1,9 @@
-"""훅 방식 에이전트 현황: hooks/agent_hook.py 가 남긴 상태 파일을 모아 프로젝트별로 묶는다.
+"""로컬 에이전트 현황: 훅 기록과 OSC 7501 공급자를 모아 프로젝트별로 묶는다.
 
 Herdr 없이도 VS Code·Cursor·iTerm·Ghostty·터미널 등 어디서 도는 Claude Code / Codex 세션을 볼 수 있다.
   - 이 맥: ~/.cache/d200/agents/*.json
   - 원격 맥(config hooks.hosts): SSH 로 같은 폴더를 읽는다
+  - OSC 7501: 지원 터미널 공급자(현재 Rex)가 보관한 표준 프로그램 상태
   - 프로세스가 끝난 세션(pid 없음)과 하루 넘게 갱신 없는 세션은 정리한다
 눌렀을 때 이동: 그 세션이 도는 앱(iTerm·Terminal 은 해당 탭, VS Code·Cursor 는 프로젝트 창,
 Herdr 는 그 에이전트, 그 외는 앱 활성화)
@@ -17,12 +18,16 @@ import subprocess
 
 import platform_compat
 import remote_herdr
+import osc_providers
 from config import CFG
 from remote_herdr import StudioState, Workspace
 
 AGENTS_DIR = "~/.cache/d200/agents"
 # Windows: Herdr 안에서 도는데 훅 기록이 없는 에이전트도 덱에 올린다 (config "herdr_sessions": false 로 끔)
 HERDR_SESSIONS = platform_compat.IS_WINDOWS and CFG.get("herdr_sessions", True)
+# Terminal providers can expose the generic OSC 7501 Program Status Protocol.
+# Rex is the first provider.  "rex_sessions" is accepted as a compatibility alias for the early implementation.
+OSC7501_ENABLED = CFG.get("osc7501", CFG.get("rex_sessions", True))
 STALE_SEC = 24 * 3600
 
 # 원격(또는 로컬)에서 실행: 살아 있는 세션만 JSON 목록으로 출력, 죽은 세션 파일은 삭제
@@ -49,7 +54,7 @@ def alive(pid):
     except Exception:
         return False
 out = []
-for p in glob.glob(os.path.expanduser("%s/*.json.*")):  # 훅이 덮어쓰다 남긴 임시 파일 (1분 지나면 버려진 것)
+for p in glob.glob(os.path.expanduser("%s/*.json.*")):  # abandoned atomic-write temp files
     try:
         if time.time() - os.path.getmtime(p) > 60:
             os.remove(p)
@@ -57,7 +62,7 @@ for p in glob.glob(os.path.expanduser("%s/*.json.*")):  # 훅이 덮어쓰다 �
         pass
 for p in glob.glob(os.path.expanduser("%s/*.json")):
     try:
-        with open(p) as f:  # 바로 닫는다: 열려 있는 동안엔 Windows 에서 훅이 덮어쓰지 못한다
+        with open(p) as f:  # close promptly; Windows writers cannot replace an open file
             d = json.load(f)
         if not alive(int(d.get("pid") or 0)) or time.time() - d.get("updated", 0) > %d:
             os.remove(p)
@@ -77,7 +82,7 @@ def _scan(host: str | None) -> list[dict]:
     cmd = platform_compat.python_cmd() + ["-"] if host is None else \
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "python3", "-"]
     try:
-        r = subprocess.run(cmd, input=SCAN, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, input=SCAN, capture_output=True, text=True, encoding="utf-8", timeout=15)
         items = json.loads(r.stdout)
     except Exception:
         return []
@@ -150,10 +155,42 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     return out
 
 
+def _merge_osc(items: list[dict]) -> list[dict]:
+    """Add OSC 7501 provider sessions and replace duplicate local hook records.
+
+    The protocol state is authoritative.  A hook record can still contribute
+    the project/title it learned from the agent payload, but one Rex terminal
+    must remain one AgentDeck member even when both integrations are installed.
+    """
+    if not OSC7501_ENABLED:
+        return items
+    provider_items = osc_providers.scan()
+    for provided in provider_items:
+        location = provided.get("provider_location")
+        pid, agent = int(provided.get("pid") or 0), provided.get("agent")
+        matches = [d for d in items if d.get("_ssh") is None and not d.get("herdr_terminal")
+                   and d.get("agent") == agent and
+                   ((location and d.get("provider_location") == location) or
+                    (pid and int(d.get("pid") or 0) == pid))]
+        if matches:
+            best = max(matches, key=lambda d: (bool(d.get("top", True)), float(d.get("updated") or 0)))
+            for key in ("cwd", "project", "title", "started"):
+                if best.get(key):
+                    provided[key] = best[key]
+            items = [d for d in items if d not in matches]
+        if not provided.get("project") or provided.get("project") == "Rex":
+            provided["project"] = _project_name(provided.get("cwd") or "", provided.get("project") or "Rex")
+        elif provided.get("cwd") and not matches:
+            provided["project"] = _project_name(provided["cwd"], provided["project"])
+        items.append(provided)
+    return items
+
+
 def state(hosts: list[str | None]) -> StudioState:
     items = [d for h in hosts for d in _scan(h)]
     if None in hosts:
         items += _herdr_sessions(items)
+        items = _merge_osc(items)
     groups: dict[str, Workspace] = {}
     _sessions.clear()
     for d in sorted(items, key=lambda x: x.get("started", 0)):
@@ -164,7 +201,8 @@ def state(hosts: list[str | None]) -> StudioState:
         ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
         _sessions[term] = d
-        ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
+        ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)),
+               alert_token=str(d.get("alert_token") or ""))
     _prune_tab_ids()
     # 알림·작업 중인 프로젝트를 앞쪽에 (같은 상태면 이름순)
     ordered = sorted(groups.values(), key=lambda w: (-w.attention, -w.done, -w.working, w.name))
@@ -182,6 +220,10 @@ def focus_session(term: str) -> bool:
         return False
     if d.get("_ssh") is not None:
         return False  # 다른 맥에서 도는 세션: 이 맥에서 창을 띄울 수 없음
+    if d.get("status_provider") and osc_providers.focus(d):
+        return True
+    # A hook can know its provider before the optional provider CLI is
+    # reachable.  Fall through to the ordinary app/terminal focus path.
     if d.get("herdr_terminal"):  # Herdr 안의 세션: Herdr 창에서 그 에이전트를 보여 준다 (macOS · Windows 같음)
         return remote_herdr.focus_terminal(d["herdr_terminal"])
     if d.get("platform") == "win32":
@@ -292,15 +334,22 @@ def _prune_tab_ids() -> None:
 
 
 def seen_terms() -> list[str]:
-    """Windows: 사람이 이미 본 세션들 (덱에서 누른 것처럼 알림을 확인한 것으로 친다).
+    """사람이 이미 본 세션들 (덱에서 누른 것처럼 알림을 확인한 것으로 친다).
 
+    - OSC 공급자: 공급자가 확실히 전면에 표시됐다고 판정한 세션
     - Windows Terminal: 맨 앞 탭에서 도는 세션
     - Herdr: 맨 앞 Herdr 창에서 보고 있는 에이전트, 또는 Herdr 창에서 이미 본 완료
     """
+    out = _osc_seen_terms()
     if not platform_compat.IS_WINDOWS:
-        return []
-    out = _herdr_seen_terms()
+        return out
+    out += [t for t in _herdr_seen_terms() if t not in out]
     return out + [t for t in _terminal_seen_terms() if t not in out]
+
+
+def _osc_seen_terms() -> list[str]:
+    return [term for term, d in list(_sessions.items())
+            if d.get("_ssh") is None and d.get("status_provider") and osc_providers.seen(d)]
 
 
 def _herdr_seen_terms() -> list[str]:
@@ -327,8 +376,9 @@ def _terminal_seen_terms() -> list[str]:
     tab_id, tab = info
     out = []
     for term, d in list(_sessions.items()):
-        if d.get("_ssh") is not None or d.get("platform") != "win32" or d.get("herdr_terminal"):
-            continue  # Herdr 세션은 _herdr_seen_terms 가 본다
+        if d.get("_ssh") is not None or d.get("platform") != "win32" \
+                or d.get("herdr_terminal") or d.get("status_provider"):
+            continue  # Herdr·Rex 세션은 각 전용 API가 본다
         key = _tab_key(term, d)
         if tab_id and _tab_ids.get(key) == tab_id:
             out.append(term)

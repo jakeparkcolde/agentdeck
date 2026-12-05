@@ -40,6 +40,16 @@ class HookRecordTest(unittest.TestCase):
         if pc.IS_WINDOWS:
             self.assertNotEqual(rec["app"], "herdr")
 
+    def test_records_rex_block(self):
+        home = Path(tempfile.mkdtemp())
+        rec = run_hook(home, {"TERM_PROGRAM": "rex", "REX_BLOCK": "block:b1", "REX_SERVER": "local"}, "r1")
+        self.assertEqual((rec["rex_block"], rec["rex_server"]), ("block:b1", "local"))
+        self.assertEqual((rec["status_provider"], rec["provider_location"]), ("rex", "rex:block:b1"))
+        if pc.IS_WINDOWS:
+            self.assertEqual(rec["app"], "rex")
+        if pc.IS_MAC:
+            self.assertEqual(rec["bundle"], "com.superlogical.rex")
+
 
 class FocusTest(unittest.TestCase):
     def test_press_focuses_agent_in_herdr(self):
@@ -144,6 +154,7 @@ class HerdrSessionsTest(unittest.TestCase):
         with mock.patch.object(hook_agents, "HERDR_SESSIONS", enabled), \
                 mock.patch.object(hook_agents, "_scan", return_value=[dict(d, _ssh=None) for d in hook_items]), \
                 mock.patch.object(hook_agents, "_project_name", side_effect=lambda cwd, fb: fb), \
+                mock.patch.object(hook_agents.osc_providers, "scan", return_value=[]), \
                 mock.patch.dict(hook_agents._herdr_pids, {}, clear=True), \
                 mock.patch.object(remote_herdr, "local_terminals", return_value=[dict(t) for t in self.TERMS]) as ls, \
                 mock.patch.object(remote_herdr, "foreground_pid", side_effect=lambda a: pids.get(a, 0)):

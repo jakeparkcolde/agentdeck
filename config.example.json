@@ -4,6 +4,7 @@
     "driver": "auto"
   },
   "agent_source": "hooks",
+  "osc7501": true,
   "hooks": {
     "hosts": [
       null

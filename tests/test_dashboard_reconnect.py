@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import dashboard
+from remote_herdr import StudioState, Workspace
 
 
 class DashboardReconnectTest(unittest.TestCase):
@@ -29,3 +30,21 @@ class DashboardReconnectTest(unittest.TestCase):
             with self.subTest(method=render.__name__):
                 self.assertIsNone(render())
                 self.dash.deck.set_buttons.assert_not_called()
+
+    def test_signature_changes_when_same_status_gets_new_alert_version(self):
+        first = Workspace("p")
+        first.add("t", "codex", "done", alert_token="v1")
+        second = Workspace("p")
+        second.add("t", "codex", "done", alert_token="v2")
+
+        self.assertNotEqual(dashboard.signature(StudioState(True, [first])),
+                            dashboard.signature(StudioState(True, [second])))
+
+    def test_signature_changes_when_idle_agent_identity_changes(self):
+        first = Workspace("p")
+        first.add("claude-term", "claude-code", "idle")
+        second = Workspace("p")
+        second.add("codex-term", "codex", "idle")
+
+        self.assertNotEqual(dashboard.signature(StudioState(True, [first])),
+                            dashboard.signature(StudioState(True, [second])))

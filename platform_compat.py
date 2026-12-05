@@ -235,20 +235,49 @@ def _image_name(pid: int) -> str:
         kernel32.CloseHandle(h)
 
 
-def foreground_exe() -> str:
-    """Windows: 맨 앞 창의 실행 파일 이름 (소문자). 다른 OS 나 모르면 ""."""
+def foreground_pid() -> int:
+    """Windows: 맨 앞 창의 프로세스 ID. 다른 OS 나 모르면 0."""
     if not IS_WINDOWS:
-        return ""
+        return 0
     import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return ""
+        return 0
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return _image_name(pid.value)
+    return int(pid.value)
+
+
+def foreground_exe() -> str:
+    """Windows: 맨 앞 창의 실행 파일 이름 (소문자). 다른 OS 나 모르면 ""."""
+    return _image_name(foreground_pid()) if IS_WINDOWS else ""
+
+
+def foreground_bundle() -> str:
+    """macOS: 맨 앞 앱의 bundle identifier. 다른 OS 나 모르면 "".
+
+    lsappinfo reads LaunchServices directly and does not require Accessibility
+    or Apple Events permission, unlike querying System Events with AppleScript.
+    """
+    if not IS_MAC:
+        return ""
+    tool = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+            "LaunchServices.framework/Support/lsappinfo")
+    try:
+        front = subprocess.run([tool, "front"], capture_output=True, text=True,
+                               timeout=2).stdout.strip()
+        if not front:
+            return ""
+        info = subprocess.run([tool, "info", "-only", "bundleID", front],
+                              capture_output=True, text=True, timeout=2).stdout
+        match = re.search(r'"?(?:bundleID|CFBundleIdentifier)"?\s*=\s*"([^"]+)"',
+                          info, re.IGNORECASE)
+        return match.group(1).lower() if match else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def find_app_window(exe: str) -> int:
