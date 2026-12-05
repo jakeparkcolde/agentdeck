@@ -311,6 +311,46 @@ def raise_herdr() -> bool:
         return False
 
 
+def foreground_pid() -> int:
+    """Windows: 맨 앞 창의 프로세스 ID. 다른 OS 나 모르면 0."""
+    if not IS_WINDOWS:
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def foreground_bundle() -> str:
+    """macOS: 맨 앞 앱의 bundle identifier. 다른 OS 나 모르면 "".
+
+    lsappinfo reads LaunchServices directly and does not require Accessibility
+    or Apple Events permission, unlike querying System Events with AppleScript.
+    """
+    if not IS_MAC:
+        return ""
+    tool = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+            "LaunchServices.framework/Support/lsappinfo")
+    try:
+        front = subprocess.run([tool, "front"], capture_output=True, text=True,
+                               timeout=2).stdout.strip()
+        if not front:
+            return ""
+        info = subprocess.run([tool, "info", "-only", "bundleID", front],
+                              capture_output=True, text=True, timeout=2).stdout
+        match = re.search(r'"?(?:bundleID|CFBundleIdentifier)"?\s*=\s*"([^"]+)"',
+                          info, re.IGNORECASE)
+        return match.group(1).lower() if match else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def activate_hwnd(hwnd: int) -> bool:
     """Windows: 창 하나를 맨 앞으로 (최소화돼 있으면 복원)."""
     if not IS_WINDOWS or not hwnd:

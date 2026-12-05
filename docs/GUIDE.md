@@ -219,6 +219,8 @@ agy는 SSH로 공식 CLI의 읽기 전용 명령을 실행해요. 원격 컴퓨�
 #### A. 훅 방식 (`"hooks"`, 추천)
 VS Code, Cursor, iTerm, Ghostty, 기본 터미널 등 **어디서 돌든** 동작해요.
 
+**Rex에서는 훅 대신 OSC 7501 표준 상태를 직접 읽습니다.** Rex 서버가 보관한 `idle / working / blocked / done / error`를 가져오므로, Rex 안의 Claude Code·Codex는 AgentDeck 훅을 따로 설치하지 않아도 나타납니다. 칸을 누르면 해당 Rex 세션·탭·pane으로 이동합니다. 필요하면 `"osc7501": false`로 표준 상태 공급자를 끌 수 있어요.
+
 ```bash
 python3 scripts/install-hooks.py           # Claude Code
 python3 scripts/install-hooks.py --codex   # Codex도 함께 (기존 notify 설정은 유지)
@@ -232,6 +234,7 @@ python3 scripts/install-hooks.py --codex   # Codex도 함께 (기존 notify 설�
 | VS Code, Cursor | 그 프로젝트 창을 앞으로 |
 | Herdr | Windows는 로컬 Herdr 상태로 주소를 교정합니다. macOS는 훅이 기록한 앱과 터미널 주소로 이동합니다. |
 | Ghostty 등 그 밖의 앱 | 그 앱을 앞으로 |
+| Rex | 해당 세션·탭·pane으로 정확히 이동 |
 | 다른 맥 | 화면에 표시만 돼요 |
 
 다른 맥의 에이전트도 보려면 그 맥에서도 `install-hooks.py`를 실행하고, `config.json`의 `hooks.hosts`에 SSH 주소를 추가하세요.
@@ -410,6 +413,7 @@ Google Flow와 Higgsfield는 남은 크레딧을 **웹 화면에서만** 보여�
   "aquarium_fish": 14,          // 어항 물고기 수
   "agent_source": "hooks",      // 에이전트 현황 방식: "hooks" 또는 "herdr"
   "herdr_sessions": true,       // Windows 훅 방식에서 로컬 Herdr live 세션을 함께 표시
+  "osc7501": true,               // 지원 터미널의 표준 상태 수집 (현재 공급자: Rex)
   "hooks": {
     "hosts": [null, "studio"]   // 훅 상태를 읽을 컴퓨터 (null = 이 맥)
   },
@@ -449,6 +453,7 @@ Google Flow와 Higgsfield는 남은 크레딧을 **웹 화면에서만** 보여�
 | 컴퓨터에 바로 꽂았는데 D200에 기본 버튼만 보여요 | 가끔 장치가 다른 모양(USB `18d1:d002`)으로만 잡혀요. `brew install libusb`를 해 두면 대시보드가 알아서 다시 인식시켜요. 설치하지 않았다면 다시 꽂거나 USB 허브를 거쳐 꽂으세요 |
 | 버튼을 누르면 글자가 입력돼요 | 대시보드가 꺼져 있어서 장치가 기본 키보드 모드로 동작하는 거예요. `dashboard.log`에서 오류를 확인하세요 |
 | 에이전트가 안 보여요 (훅 방식) | 훅을 설치한 뒤 **새로 시작한 세션**부터 보여요. `ls ~/.cache/d200/agents`에 파일이 생기는지 확인하세요 |
+| Rex 에이전트가 안 보여요 | `rex ls`가 서버를 찾는지, 해당 프로그램이 OSC 7501 상태를 보내는지 확인하세요. `rex api describe com.superlogical.terminal.program_status`가 없으면 Rex를 업데이트하세요. macOS에서는 `REX_BIN_DIR`, PATH, `/Applications/Rex.app` 내부 CLI 순서로 자동 탐색합니다 |
 | 다른 맥 칸이 "OFF"예요 | `ssh 주소 echo ok`가 비밀번호 없이 되는지 확인하세요 |
 | 맥북 휴지통 비우기를 누르면 권한을 물어요 | 처음 한 번 "Finder 제어 허용"을 눌러주세요 |
 | Claude 한도가 "-"예요 | 상태줄 래퍼 설정을 확인하고 Claude Code를 한 번 사용하세요 |

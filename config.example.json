@@ -5,6 +5,7 @@
   },
   "agent_source": "hooks",
   "herdr_sessions": true,
+  "osc7501": true,
   "hooks": {
     "hosts": [
       null

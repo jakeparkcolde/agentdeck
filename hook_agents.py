@@ -1,8 +1,9 @@
-"""훅 방식 에이전트 현황: hooks/agent_hook.py 가 남긴 상태 파일을 모아 프로젝트별로 묶는다.
+"""로컬 에이전트 현황: 훅 기록과 OSC 7501 공급자를 모아 프로젝트별로 묶는다.
 
 Herdr 없이도 VS Code·Cursor·iTerm·Ghostty·터미널 등 어디서 도는 Claude Code / Codex 세션을 볼 수 있다.
   - 이 맥: ~/.cache/d200/agents/*.json
   - 원격 맥(config hooks.hosts): SSH 로 같은 폴더를 읽는다
+  - OSC 7501: 지원 터미널 공급자(현재 Rex)가 보관한 표준 프로그램 상태
   - 프로세스가 끝난 세션(pid 없음)과 하루 넘게 갱신 없는 세션은 정리한다
 눌렀을 때 이동: 그 세션이 도는 앱(iTerm·Terminal 은 해당 탭, VS Code·Cursor 는 프로젝트 창,
 Herdr 는 그 에이전트, 그 외는 앱 활성화)
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import threading
 
+import osc_providers
 import platform_compat
 import remote_herdr
 from config import CFG
@@ -25,6 +27,9 @@ from remote_herdr import StudioState, Workspace
 AGENTS_DIR = "~/.cache/d200/agents"
 # Windows: Herdr 안에서 도는데 훅 기록이 없는 에이전트도 덱에 올린다 (false 로 끌 수 있음).
 HERDR_SESSIONS = platform_compat.IS_WINDOWS and CFG.get("herdr_sessions", True)
+# Terminal providers can expose the generic OSC 7501 Program Status Protocol.
+# Rex is the first provider.  "rex_sessions" is accepted as a compatibility alias for the early implementation.
+OSC7501_ENABLED = CFG.get("osc7501", CFG.get("rex_sessions", True))
 STALE_SEC = 24 * 3600
 
 # 원격(또는 로컬)에서 실행: 살아 있는 세션만 JSON 목록으로 출력, 죽은 세션 파일은 삭제
@@ -80,7 +85,7 @@ def _scan(host: str | None) -> list[dict]:
     cmd = platform_compat.python_cmd() + ["-"] if host is None else \
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "python3", "-"]
     try:
-        r = subprocess.run(cmd, input=SCAN, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, input=SCAN, capture_output=True, text=True, encoding="utf-8", timeout=15)
         items = json.loads(r.stdout)
     except Exception:
         return []
@@ -220,11 +225,49 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     return out
 
 
+def _merge_osc(items: list[dict]) -> list[dict]:
+    """Add OSC 7501 provider sessions and replace duplicate local hook records.
+
+    The protocol state is authoritative.  A hook record can still contribute
+    the project/title it learned from the agent payload, but one Rex terminal
+    must remain one AgentDeck member even when both integrations are installed.
+    """
+    if not OSC7501_ENABLED:
+        return items
+    provider_items = osc_providers.scan()
+    for provided in provider_items:
+        location = provided.get("provider_location")
+        pid, agent = int(provided.get("pid") or 0), provided.get("agent")
+        eligible = [d for d in items if d.get("top", True) and d.get("_ssh") is None
+                    and d.get("agent") == agent and not (d.get("herdr_terminal") and not _other_app(d))
+                    and all(not d.get(k) or d[k] == provided.get(k)
+                            for k in ("app", "bundle", "term_program", "status_provider", "provider_location"))]
+        matches = [d for d in eligible if location and d.get("provider_location") == location]
+        if not matches and pid:
+            by_pid = [d for d in eligible if int(d.get("pid") or 0) == pid]
+            owners = sum(p.get("agent") == agent and int(p.get("pid") or 0) == pid for p in provider_items)
+            if owners == 1 and len(by_pid) == 1:
+                matches = by_pid
+        if matches:
+            best = max(matches, key=lambda d: float(d.get("updated") or 0))
+            for key in ("cwd", "project", "title", "started"):
+                if best.get(key):
+                    provided[key] = best[key]
+            items = [d for d in items if d not in matches]
+        if not provided.get("project") or provided.get("project") == "Rex":
+            provided["project"] = _project_name(provided.get("cwd") or "", provided.get("project") or "Rex")
+        elif provided.get("cwd") and not matches:
+            provided["project"] = _project_name(provided["cwd"], provided["project"])
+        items.append(provided)
+    return items
+
+
 def state(hosts: list[str | None]) -> StudioState:
     global _sessions
     items = [d for h in hosts for d in _scan(h)]
     if None in hosts:
         items += _herdr_sessions(items)
+        items = _merge_osc(items)
     groups: dict[str, Workspace] = {}
     sessions = {}
     for d in sorted(items, key=lambda x: x.get("started", 0)):
@@ -235,7 +278,8 @@ def state(hosts: list[str | None]) -> StudioState:
         ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
         sessions[term] = d
-        ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
+        ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)),
+               alert_token=str(d.get("alert_token") or ""))
     with _session_lock:
         _sessions = sessions
         _prune_tab_ids()
@@ -255,6 +299,10 @@ def focus_session(term: str) -> bool:
         return False
     if d.get("_ssh") is not None:
         return False  # 다른 맥에서 도는 세션: 이 맥에서 창을 띄울 수 없음
+    if OSC7501_ENABLED and d.get("status_provider") and osc_providers.focus(d):
+        return True
+    # A hook can know its provider before the optional provider CLI is
+    # reachable.  Fall through to the ordinary app/terminal focus path.
     addr = d.get("herdr_terminal") or ""
     if addr and "/" not in addr and not _other_app(d):
         return remote_herdr.focus_terminal(addr)
@@ -382,21 +430,21 @@ def _remember_tab(term: str, record: dict, tab_id: str) -> None:
 
 
 def seen_terms() -> list[str]:
-    """Windows: 사람이 이미 본 세션들 = 맨 앞에 있는 Windows Terminal 탭에서 도는 세션들
-    (덱에서 누른 것처럼 알림을 확인한 것으로 친다).
-
-    기억해 둔 탭번호가 같으면 이름이 달라도 그 탭, 아니면 이름이 같은 탭 (이때 탭번호를 새로 기억)."""
-    if not platform_compat.IS_WINDOWS:
-        return []
-    info = platform_compat.foreground_terminal_tab_info()
-    if not info:
-        return []
-    tab_id, tab = info
-    out = []
+    """Sessions the local user is already viewing in an OSC provider or Windows Terminal."""
     with _session_lock:
         sessions, known = _sessions, _tab_ids.copy()
+    out = [term for term, d in sessions.items()
+           if OSC7501_ENABLED and d.get("_ssh") is None and d.get("status_provider") and osc_providers.seen(d)]
+    if not platform_compat.IS_WINDOWS:
+        return out
+    info = platform_compat.foreground_terminal_tab_info()
+    if not info:
+        return out
+    tab_id, tab = info
     for term, d in sessions.items():
-        if d.get("_ssh") is not None or d.get("platform") != "win32":
+        if d.get("_ssh") is not None or d.get("platform") != "win32" \
+                or d.get("app") not in (None, "", "terminal") or d.get("status_provider") \
+                or (d.get("herdr_terminal") and not _other_app(d)):
             continue
         key = _tab_key(term, d)
         if tab_id and known.get(key) == tab_id:

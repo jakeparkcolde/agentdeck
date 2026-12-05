@@ -46,8 +46,8 @@ from pomodoro import PRESETS, Pomodoro, notify_done
 from remote_agy import HOST as AGY_HOST
 from remote_agy import agy_quota
 import remote_agy
-from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, apply_ack, focus,
-                          studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
+from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, alert_keys_for_terms, apply_ack,
+                          focus, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
 from usage import claude_usage, codex_live, codex_usage
 
 REFRESH_SEC = 30
@@ -82,7 +82,12 @@ SEEN_POLL_SEC = 2
 
 def signature(s: StudioState) -> tuple:
     """화면에 영향을 주는 스튜디오 상태 요약 (바뀌었을 때만 다시 그리기)."""
-    return (s.online, tuple((w.name, w.working, w.attention, w.done, w.idle) for w in s.workspaces))
+    return (s.online, tuple((
+        w.name, w.working, w.attention, w.done, w.idle,
+        tuple(w.attention_terms), tuple(w.done_terms), tuple(w.working_terms),
+        tuple(sorted(w.agents.items())), tuple(sorted(w.alert_tokens.items())),
+        tuple((m.term, m.app, m.status, m.top, m.alert_token, m.tab, m.pane) for m in w.members),
+    ) for w in s.workspaces))
 
 
 def _agy_label(name: str) -> str:
@@ -823,7 +828,7 @@ class Dashboard:
             if idx < len(panes):
                 m = panes[idx]
                 with self._studio_lock:
-                    self.acked |= {(m.term, "attention"), (m.term, "done")}
+                    self.acked |= alert_keys_for_terms(self.raw_studio, [m.term])
                     self.set_studio(self.raw_studio)
                 self.render()
                 # 처음 누름: 이동 + 확대 / 같은 pane 다시 누름: 원래 배치로
@@ -873,8 +878,7 @@ class Dashboard:
             with self._studio_lock:
                 if self.raw_studio is not raw:
                     return
-                current = set().union(*(alert_keys(w) for w in raw.workspaces))
-                new = ({(t, k) for t in terms for k in ("attention", "done")} & current) - self.acked
+                new = alert_keys_for_terms(raw, terms) - self.acked
                 if not new:
                     return
                 self.acked |= new
