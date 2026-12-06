@@ -47,7 +47,10 @@ IS_WINDOWS = sys.platform == "win32"
 # Windows: 훅은 Git Bash · cmd 같은 셸을 거쳐 실행되므로 부모 프로세스가 곧 사라지는 셸이다.
 # 셸을 건너뛰며 위로 올라가 진짜 에이전트(claude · node · codex) 와 그 창을 가진 앱을 찾는다
 _WIN_PASS = {"bash.exe", "sh.exe", "dash.exe", "env.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe",
-             "python.exe", "pythonw.exe", "py.exe", "uv.exe", "uvx.exe"}
+             "python.exe", "pythonw.exe", "py.exe", "uv.exe", "uvx.exe",
+             # Codex 앱은 업데이트 때 notify 맨 앞에 Computer Use 를 넣고 우리 훅을 그 자식(--previous-notify)으로 돌린다.
+             # 이건 곧 끝나는 중계라서 에이전트로 적으면 대시보드가 끝난 세션으로 보고 지운다 → 건너뛰고 codex.exe 를 적는다
+             "codex-computer-use.exe"}
 _WIN_APPS = {"windowsterminal.exe": "terminal", "code.exe": "code", "code - insiders.exe": "code",
              "cursor.exe": "cursor", "windsurf.exe": "windsurf", "wezterm-gui.exe": "wezterm",
              "alacritty.exe": "alacritty", "idea64.exe": "idea", "pycharm64.exe": "pycharm"}
