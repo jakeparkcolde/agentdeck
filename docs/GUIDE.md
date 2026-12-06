@@ -121,10 +121,10 @@ Windows에서 달라지는 점:
 |---|---|
 | 글꼴 | 맑은 고딕 · Segoe UI · Segoe UI Emoji |
 | 화면 언어 (`"ui_lang": "auto"`) | Windows 표시 언어 |
-| 작업 현황 칸 누르기 | VS Code · Cursor는 그 프로젝트 창, 그 밖(Windows Terminal 등)은 세션이 도는 앱 창을 앞으로 |
+| 작업 현황 칸 누르기 | VS Code · Cursor는 프로젝트 창, Herdr는 해당 에이전트, 그 밖은 세션의 앱 창을 앞으로 |
 | 머신 페이지 | 이 PC의 CPU · 메모리 · 디스크 (원격 맥은 지금처럼 SSH) |
 | 뽀모도로 알림 | 알림 센터 토스트 + 알림음 |
-| 아직 맥에서만 | 효과음, Herdr 연동, 발표 모드(슬라이드 넘기기 · 녹음), Mole 정리, 히트맵 탭 열기 |
+| 아직 맥에서만 | 효과음, 발표 모드(슬라이드 넘기기 · 녹음), Mole 정리, 히트맵 탭 열기 |
 
 ## 3. 화면 기본 사용법
 
@@ -229,6 +229,7 @@ python3 scripts/install-hooks.py --codex   # Codex도 함께 (기존 notify 설�
 |---|---|
 | iTerm2, 터미널 앱 | 그 탭으로 정확히 이동 |
 | VS Code, Cursor | 그 프로젝트 창을 앞으로 |
+| Herdr | live 상태로 중복·오래된 주소를 교정하고 해당 에이전트로 이동 |
 | Ghostty 등 그 밖의 앱 | 그 앱을 앞으로 |
 | 다른 맥 | 화면에 표시만 돼요 |
 
@@ -407,6 +408,7 @@ Google Flow와 Higgsfield는 남은 크레딧을 **웹 화면에서만** 보여�
   "higgsfield": {"enabled": false}, // Higgsfield 남은 크레딧 (2페이지)
   "aquarium_fish": 14,          // 어항 물고기 수
   "agent_source": "hooks",      // 에이전트 현황 방식: "hooks" 또는 "herdr"
+  "herdr_sessions": true,       // Windows 훅 방식에서 로컬 Herdr live 세션을 함께 표시
   "hooks": {
     "hosts": [null, "studio"]   // 훅 상태를 읽을 컴퓨터 (null = 이 맥)
   },

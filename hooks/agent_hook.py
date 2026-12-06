@@ -228,6 +228,7 @@ def _base(agent: str, session: str, cwd: str) -> dict:
         "tty": _ps(ppid, "tty"),
         "term_program": os.environ.get("TERM_PROGRAM", ""),
         "bundle": os.environ.get("__CFBundleIdentifier", ""),  # 실행 앱 (VS Code, Cursor, iTerm…)
+        "herdr_terminal": os.environ.get("HC_TERMINAL_ID", ""),
         # 다른 프로그램이 띄운 비대화형 실행(-p/--print, exec)은 하위 작업으로 본다
         "top": not any(f in f" {args} " for f in (" -p ", " --print ", " exec ")),
         "updated": time.time(),
@@ -241,6 +242,9 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
         pid, name, app_pid, app = os.getppid(), "", 0, ""
     if not app and os.environ.get("TERM_PROGRAM") == "vscode":  # VS Code 계열 내장 터미널
         app = "cursor" if "cursor" in os.environ.get("VSCODE_GIT_ASKPASS_NODE", "").lower() else "code"
+    herdr_terminal = os.environ.get("HC_TERMINAL_ID", "")
+    if herdr_terminal:
+        app = "herdr"  # GUI 는 별도 프로세스. 터미널 주소로 정확한 에이전트를 찾는다
     return {
         "id": f"{agent}-{session}",
         "agent": agent,
@@ -256,6 +260,7 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
         "agent_exe": name,
         "app": app,  # terminal · code · cursor … (눌렀을 때 이동에 쓴다)
         "app_pid": app_pid,
+        "herdr_terminal": herdr_terminal,
         "top": True,  # Windows 에선 명령줄을 읽지 않으므로 비대화형 실행을 가려내지 않는다
         "updated": time.time(),
     }

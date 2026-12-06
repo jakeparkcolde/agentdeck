@@ -69,7 +69,8 @@ Claude · Codex · agy의 **5시간 / 주간 남은 한도**(선택: Google Flow
 ### 3 · 에이전트 작업 현황
 프로젝트별 에이전트 상태와 실행 수
 - 🟨 결정 필요 · 🟩 완료 → **깜빡임**, 누르면 그 창으로 이동
-- **VS Code, Cursor, iTerm, Ghostty, 터미널** 어디서 돌든 훅으로 수집
+- **VS Code, Cursor, iTerm, Ghostty, 터미널, Herdr** 어디서 돌든 훅으로 수집
+- Herdr 세션은 live 상태와 합쳐 중복·오래된 주소를 교정하고, 누르면 해당 에이전트로 이동
 - [Herdr](https://herdr.dev) 사용자는 리드 pane 확대 같은 기능을 더 쓸 수 있어요
 
 <sub>→ [가이드: 에이전트 현황](docs/GUIDE.md#42-에이전트-작업-현황-3페이지)</sub>
