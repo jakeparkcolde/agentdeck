@@ -296,6 +296,18 @@ class RexFocusTest(unittest.TestCase):
 
 
 class HookMergeTest(unittest.TestCase):
+    def test_working_agent_is_focused_before_completed_agent(self):
+        import hook_agents
+        from remote_herdr import Workspace
+
+        ws = Workspace("mixed")
+        ws.add("done", "codex", "done")
+        ws.add("working", "claude-code", "working")
+        with mock.patch.object(hook_agents, "focus_session", return_value=True) as focus:
+            self.assertTrue(hook_agents.focus(ws))
+        focus.assert_called_once_with("working")
+        self.assertEqual(ws.focus_target, "working")
+
     def test_osc_record_replaces_duplicate_hook_record(self):
         import hook_agents
 

@@ -511,8 +511,8 @@ def _focus_windows(d: dict, term: str = "") -> bool:
 
 
 def focus(ws: Workspace, step: int = 0) -> bool:
-    """처음: 결정 필요 > 완료 > 작업 중 세션으로 / 반복 누름: 그 프로젝트의 세션을 차례로."""
-    order = ws.attention_terms + ws.done_terms + ws.working_terms
+    """처음: 결정 필요 > 작업 중 > 완료 세션으로 / 반복 누름: 그 프로젝트의 세션을 차례로."""
+    order = ws.attention_terms + ws.working_terms + ws.done_terms
     order += [m.term for m in ws.members if m.term not in order]
     return focus_session(order[step % len(order)]) if order else False
 
