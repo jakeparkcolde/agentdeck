@@ -36,6 +36,15 @@ class Window:
 
 
 @dataclass
+class ModelWindow:
+    """공급자가 따로 제한하는 모델군의 한도 창."""
+
+    name: str
+    window: Window
+    window_minutes: int | None = None
+
+
+@dataclass
 class ClaudeUsage:
     today_tokens: int = 0  # input + cache_creation + output (cache_read 제외)
     today_output: int = 0
@@ -48,6 +57,7 @@ class ClaudeUsage:
     by_model: dict[str, int] = field(default_factory=dict)
     five_hour: Window = field(default_factory=Window)  # statusline 스냅샷 있을 때만
     seven_day: Window = field(default_factory=Window)
+    model_limits: list[ModelWindow] = field(default_factory=list)
 
 
 @dataclass
@@ -57,6 +67,7 @@ class CodexUsage:
     primary: Window = field(default_factory=Window)
     secondary: Window = field(default_factory=Window)
     primary_window_min: int | None = None
+    model_limits: list[ModelWindow] = field(default_factory=list)
     credits: str | None = None
     updated: datetime | None = None
 
@@ -221,6 +232,63 @@ def claude_usage(now: datetime | None = None, hosts: list[str | None] | None = N
     return u
 
 
+def parse_claude_limits(payload: dict) -> ClaudeUsage:
+    """Claude OAuth usage 응답의 전체·모델별 한도. 알 수 없는 내부 버킷은 표시하지 않는다."""
+    out = ClaudeUsage(
+        five_hour=_window(payload.get("five_hour"), "utilization", "resets_at"),
+        seven_day=_window(payload.get("seven_day"), "utilization", "resets_at"),
+    )
+    seen: set[str] = set()
+    for row in payload.get("limits") or []:
+        if not isinstance(row, dict) or row.get("kind") not in ("weekly_scoped", "model_scoped"):
+            continue
+        scope = row.get("scope") if isinstance(row.get("scope"), dict) else {}
+        model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
+        name = str(model.get("display_name") or model.get("id") or "").strip()
+        pct_key = "percent_precise" if row.get("percent_precise") is not None else "percent"
+        window = _window(row, pct_key, "resets_at")
+        if not name or window.used_percent is None:
+            continue
+        seen.add(name.lower())
+        out.model_limits.append(ModelWindow(name, window, 7 * 24 * 60))
+
+    # Older responses expose these as top-level fields instead of limits[].
+    for key, name in (("seven_day_opus", "Opus"), ("seven_day_sonnet", "Sonnet"),
+                      ("seven_day_fable", "Fable")):
+        window = _window(payload.get(key), "utilization", "resets_at")
+        if name.lower() not in seen and window.used_percent is not None:
+            out.model_limits.append(ModelWindow(name, window, 7 * 24 * 60))
+    return out
+
+
+def claude_live() -> ClaudeUsage | None:
+    """Claude Code OAuth 사용량 API에서 전체·상위 모델 한도를 조회한다. 실패하면 None."""
+    import ssl
+    import urllib.request
+
+    try:
+        import certifi
+
+        root = os.environ.get("CLAUDE_CONFIG_DIR") or f"{HOME}/.claude"
+        with open(f"{root}/.credentials.json", encoding="utf-8") as fp:
+            oauth = json.load(fp)["claudeAiOauth"]
+        req = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {oauth['accessToken']}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-code",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=8,
+                                    context=ssl.create_default_context(cafile=certifi.where())) as response:
+            payload = json.loads(response.read())
+        return parse_claude_limits(payload) if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
 def _parse_codex_file(path: str) -> list[tuple]:
     """(ts, last_total_tokens, rate_limits) 목록."""
     out = []
@@ -258,15 +326,66 @@ def codex_usage(now: datetime | None = None) -> CodexUsage:
     if latest_rl:
         ts, rl = latest_rl
         c.updated = ts
-        c.primary = _window(rl.get("primary"), "used_percent", "resets_at")
-        c.secondary = _window(rl.get("secondary"), "used_percent", "resets_at")
-        c.primary_window_min = (rl.get("primary") or {}).get("window_minutes")
-        credits = rl.get("credits") or {}
-        if credits.get("unlimited"):
-            c.credits = "무제한"
-        elif credits.get("balance") is not None:
-            c.credits = str(credits["balance"])
+        parsed = parse_codex_limits(rl)
+        c.primary = parsed.primary
+        c.secondary = parsed.secondary
+        c.primary_window_min = parsed.primary_window_min
+        c.model_limits = parsed.model_limits
+        c.credits = parsed.credits
     return c
+
+
+def _codex_window(raw: dict | None) -> tuple[Window, int | None]:
+    if not isinstance(raw, dict):
+        return Window(), None
+    reset = raw.get("reset_at") or raw.get("resets_at")
+    reset_dt = None
+    try:
+        if isinstance(reset, (int, float)):
+            reset_dt = datetime.fromtimestamp(reset, timezone.utc)
+        elif isinstance(reset, str):
+            reset_dt = _ts(reset)
+    except (OSError, OverflowError, ValueError):
+        pass
+    try:
+        used = float(raw["used_percent"]) if raw.get("used_percent") is not None else None
+    except (OverflowError, TypeError, ValueError):
+        used = None
+    try:
+        seconds = raw.get("limit_window_seconds")
+        if not seconds and raw.get("window_minutes"):
+            seconds = int(raw["window_minutes"]) * 60
+        minutes = int(seconds) // 60 if seconds else None
+    except (OverflowError, TypeError, ValueError):
+        minutes = None
+    return Window(used, reset_dt), minutes
+
+
+def parse_codex_limits(payload: dict) -> CodexUsage:
+    """Codex wham/usage 응답의 기본 창과 additional_rate_limits 모델 창."""
+    rate = payload.get("rate_limit") or payload
+    if not isinstance(rate, dict):
+        rate = {}
+    out = CodexUsage()
+    out.primary, out.primary_window_min = _codex_window(rate.get("primary_window") or rate.get("primary"))
+    out.secondary, _ = _codex_window(rate.get("secondary_window") or rate.get("secondary"))
+    for item in payload.get("additional_rate_limits") or rate.get("additional_rate_limits") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("normal_model_slug") or item.get("limit_name") or
+                   item.get("metered_feature") or "").strip()
+        limits = item.get("rate_limit") or item
+        windows = [_codex_window(limits.get(key)) for key in
+                   ("primary_window", "secondary_window", "primary", "secondary")]
+        usable = [(window, minutes) for window, minutes in windows if window.used_percent is not None]
+        if name and usable:
+            window, minutes = max(usable, key=lambda pair: pair[0].used_percent or 0)
+            out.model_limits.append(ModelWindow(name, window, minutes))
+    credits = payload.get("credits") or rate.get("credits") or {}
+    if isinstance(credits, dict):
+        balance = credits.get("balance")
+        out.credits = "무제한" if credits.get("unlimited") else (str(balance) if balance is not None else None)
+    return out
 
 
 def codex_live() -> CodexUsage | None:
@@ -296,22 +415,8 @@ def codex_live() -> CodexUsage | None:
     except Exception:
         return None
 
-    def win(w: dict | None) -> tuple[Window, int | None]:
-        if not w:
-            return Window(), None
-        reset = w.get("reset_at")
-        return (
-            Window(float(w["used_percent"]), datetime.fromtimestamp(reset, timezone.utc) if reset else None),
-            (w.get("limit_window_seconds") or 0) // 60 or None,
-        )
-
-    rl = d.get("rate_limit") or {}
-    c = CodexUsage()
-    c.primary, c.primary_window_min = win(rl.get("primary_window"))
-    c.secondary, _ = win(rl.get("secondary_window"))
+    c = parse_codex_limits(d)
     c.updated = datetime.now(timezone.utc)
-    credits = d.get("credits") or {}
-    c.credits = "무제한" if credits.get("unlimited") else credits.get("balance")
     return c
 
 

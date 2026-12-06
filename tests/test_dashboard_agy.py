@@ -19,21 +19,48 @@ class DashboardQuotaTests(unittest.TestCase):
     def setUpClass(cls):
         import dashboard
         import pages
-        from usage import ClaudeUsage, CodexUsage
+        from usage import ClaudeUsage, CodexUsage, ModelWindow, Window
         cls.dashboard = dashboard
         cls.pages = pages
         cls.claude_type = ClaudeUsage
         cls.codex_type = CodexUsage
+        cls.model_window_type = ModelWindow
+        cls.window_type = Window
 
-    def collect(self, buckets):
+    def collect(self, buckets, claude_live=None, codex_live=None):
         # 설정과 상관없이 Claude·Codex·AGY 세 열이 다 나오게 (AGY 호스트 지정, ~/.codex 있음)
         with patch.object(self.dashboard, "AGY_HOST", "test-host"), \
              patch.object(self.dashboard.Path, "exists", return_value=True), \
              patch.object(self.dashboard, "agy_quota", return_value=buckets), \
              patch.object(self.dashboard, "claude_usage", return_value=self.claude_type()), \
-             patch.object(self.dashboard, "codex_live", return_value=self.codex_type()), \
-             ThreadPoolExecutor(max_workers=2) as pool:
+             patch.object(self.dashboard, "claude_live", return_value=claude_live), \
+             patch.object(self.dashboard, "codex_live", return_value=codex_live or self.codex_type()), \
+             ThreadPoolExecutor(max_workers=3) as pool:
             return self.dashboard.collect_llms(pool)
+
+    def test_model_specific_limits_reach_summary_and_week_grid(self):
+        reset = datetime(2030, 1, 7, tzinfo=timezone.utc)
+        claude = self.claude_type(
+            five_hour=self.window_type(10, reset),
+            seven_day=self.window_type(25, reset),
+            model_limits=[self.model_window_type("Fable", self.window_type(48.8, reset), 10080)],
+        )
+        codex = self.codex_type(
+            primary=self.window_type(4, reset),
+            secondary=self.window_type(3, reset),
+            model_limits=[self.model_window_type(
+                "gpt-5.3-codex-spark", self.window_type(70, reset), 300)],
+        )
+
+        llms = self.collect([], claude_live=claude, codex_live=codex)
+
+        self.assertEqual([bar[0] for bar in self.pages.llm_tile(llms[0]).bars], ["5H", "주간", "FBL"])
+        self.assertEqual([bar[0] for bar in self.pages.llm_tile(llms[1]).bars], ["5H", "주간", "SPRK"])
+        self.assertEqual((self.pages.llm_tile(llms[0]).title, self.pages.llm_tile(llms[1]).title),
+                         ("51%", "30%"))
+        grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc))
+        self.assertIn("FBL 51%", grid[5].sub)
+        self.assertIn("SPRK 30%", grid[1].sub)
 
     def test_fixture_reaches_dashboard_showing_tightest_group(self):
         payload = json.loads((Path(__file__).parent / "fixtures/agy_quota.json").read_text())

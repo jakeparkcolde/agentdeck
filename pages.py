@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from config import CFG
@@ -40,14 +40,17 @@ class LLM:
     color: str
     five: Limit | None = None
     week: Limit | None = None
+    model_limits: list[tuple[str, Limit]] = field(default_factory=list)
     extra: str = ""  # 예: 크레딧
     login: bool = False  # 로그인이 풀려 한도를 못 읽는 상태 (칸을 길게 누르면 로그인 창)
     bars: list[tuple] | None = None
+    five_note: str = ""
     week_note: str = ""
 
     def binding(self) -> Limit | None:
         """더 빡빡한(남은 게 적은) 창."""
-        cands = [x for x in (self.five, self.week) if x and x.remaining is not None]
+        cands = [x for x in (self.five, self.week, *(lim for _, lim in self.model_limits))
+                 if x and x.remaining is not None]
         return min(cands, key=lambda x: x.remaining) if cands else None
 
 
@@ -134,6 +137,7 @@ def warn_fill(b: Button, f: Forecast | None) -> Button:
 def llm_forecast(m: "LLM", now: datetime) -> Forecast | None:
     """칸 하나에 띄울 가장 급한 경고: 바닥 예상(5H·주간) > 주간 다 못 씀."""
     fs = [forecast(m.five, now), forecast(m.week, now, waste=True)]
+    fs += [forecast(lim, now, waste=lim.window >= timedelta(days=1)) for _, lim in m.model_limits]
     fast = [f for f in fs if f and f.kind == "fast"]
     if fast:
         return min(fast, key=lambda f: f.hours or 0)
@@ -175,6 +179,10 @@ def llm_tile(m: LLM, now: datetime | None = None) -> Button:
         five = m.five.remaining if m.five else None
         week = m.week.remaining if m.week else None
         bars = [("5H", five, color_for(five)), ("주간", week, color_for(week))]
+        model = min(((name, lim) for name, lim in m.model_limits if lim.remaining is not None),
+                    key=lambda item: item[1].remaining, default=None)
+        if model:
+            bars.append((model[0], model[1].remaining, color_for(model[1].remaining)))
     return Button(
         header=m.name,
         title="" if m.bars is not None else pct(b.remaining if b else None),
@@ -193,7 +201,8 @@ def reset_list(llms: list[LLM], now: datetime) -> list[tuple[str, str, datetime,
     (아직 안 쓴 창도 포함: 다른 서비스 리셋 날짜를 보려고 누를 때).
     """
     every = sorted(((m.name, label, lim.reset, lim.remaining) for m in llms
-                    for label, lim in (("5H", m.five), ("주간", m.week)) if lim and lim.reset and lim.reset > now),
+                    for label, lim in (("5H", m.five), ("주간", m.week), *m.model_limits)
+                    if lim and lim.reset and lim.reset > now),
                    key=lambda x: x[2])
     used = [e for e in every if (e[3] or 0) < 0.999]
     return [used[0]] + [e for e in every if e is not used[0]] if used else every
@@ -301,8 +310,9 @@ def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict
             else:
                 fc = forecast(lim, now, waste=attr == "week")  # 5H 는 금방 리셋되니 "다 못 씀"은 안 봄
                 sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
-                if attr == "week" and m.week_note:
-                    sub = f"{m.week_note} · {sub}"
+                note = m.five_note if attr == "five" else m.week_note
+                if note:
+                    sub = f"{note} · {sub}"
                 p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
                                           sub=sub, bg=BG,
                                           accent=m.color, ratio=lim.remaining), fc)
