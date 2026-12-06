@@ -83,7 +83,7 @@ RESET_PICK_SEC = 15  # 요약 리셋 칸을 눌러 다른 리셋을 본 뒤 '다
 # 홈 넓은 칸: 평소엔 시계. 코드가 바뀐 뒤 처음 켜졌을 때만 '새로 바뀐 것'을 이만큼 보여 준다 (넓은 칸을 끝까지 넘기면 바로 시계로)
 HOME_FRESH_SEC = 3600
 HOME_NOTES_SEC = 60  # 시계일 때 넓은 칸을 짧게 누르면 최근 업데이트를 이만큼 보여 준다
-# 홈 첫 화면에 페이지 대신 둘 앱 바로가기 (config "home_apps", 최대 4개). 없으면 원래 홈 그대로.
+# 홈 첫 화면에 페이지 대신 둘 앱 바로가기 (config "home_apps", 첫 4개). 나머지는 더보기. 없으면 원래 홈 그대로.
 #   [{"name": "터미널", "sub": "Windows Terminal", "icon": "terminal", "color": "#9ece6a",
 #     "open": {"windows": "wt.exe", "mac": "/System/Applications/Utilities/Terminal.app"}, "focus": "WindowsTerminal.exe"}]
 #   open: 주소·앱·파일 (OS 별로 다르면 windows/mac/linux 로 나눠 적는다). focus: 이미 켜져 있으면 그 창을 앞으로 (Windows).
@@ -480,7 +480,7 @@ class Dashboard:
             items.append(short)
         items += self.home_extra
         more, back = (-1, "더보기", "다음 바로가기", "sparkle", "#565f89"), (-2, "처음으로", "첫 바로가기", "home", "#565f89")
-        if HOME_APPS is not None:  # 첫 화면 = 요약~뽀모도로 5칸 + 앱 4칸 + 더보기, 나머지 페이지는 더보기로
+        if HOME_APPS is not None:  # 첫 화면 = 요약~뽀모도로 5칸 + 앱 4칸 + 더보기
             apps = []
             for i in range(HOME_APP_SLOTS):
                 a = HOME_APPS[i] if i < len(HOME_APPS) else None
@@ -489,7 +489,12 @@ class Dashboard:
                                  str(a.get("icon") or "sparkle"), str(a.get("color") or "#7aa2f7")))
                 else:
                     apps.append((EMPTY_SLOT, "", "", "", ""))
-            return items[5:14] + [back] if self.home_more else items[:5] + apps + [more]
+            overflow = []
+            for i, a in enumerate(HOME_APPS[HOME_APP_SLOTS:], HOME_APP_SLOTS):
+                if app_target(a):
+                    overflow.append((APP_BASE - i, str(a.get("name", "")), str(a.get("sub", "")),
+                                     str(a.get("icon") or "sparkle"), str(a.get("color") or "#7aa2f7")))
+            return (overflow + items[5:])[:9] + [back] if self.home_more else items[:5] + apps + [more]
         if len(items) <= 10:
             return items
         return items[9:] + [back] if self.home_more else items[:9] + [more]

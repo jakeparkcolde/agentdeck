@@ -45,6 +45,18 @@ class HomeAppsTest(unittest.TestCase):
             self.assertIn(pg, pages)
         self.assertEqual(pages[-1], -2)  # 처음으로
 
+    def test_apps_after_first_four_move_to_more_screen(self):
+        apps = [dict(TERM, name=f"app{i}") for i in range(5)]
+        with patch.object(dashboard, "app_target", return_value="x"):
+            first = items(apps)
+            rest = items(apps, more=True)
+        self.assertEqual([p for p, *_ in first[5:9]],
+                         [dashboard.APP_BASE - i for i in range(4)])
+        self.assertNotIn(dashboard.APP_BASE - 4, [p for p, *_ in first])
+        self.assertEqual(rest[0][0], dashboard.APP_BASE - 4)
+        self.assertEqual(rest[0][1], "app4")
+        self.assertIn(6, [p for p, *_ in rest])
+
     def test_without_config_keeps_original_home(self):
         self.assertNotIn(dashboard.APP_BASE, [p for p, *_ in items(None)])
         self.assertIn(6, [p for p, *_ in items(None)])
