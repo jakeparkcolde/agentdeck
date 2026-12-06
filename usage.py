@@ -21,6 +21,7 @@ HOME = os.path.expanduser("~")
 CLAUDE_GLOB = f"{HOME}/.claude/projects/**/*.jsonl"
 CODEX_GLOB = f"{HOME}/.codex/sessions/**/*.jsonl"
 CLAUDE_STATUS = f"{HOME}/.cache/d200/claude_status.json"
+CLAUDE_LIVE_STATUS = f"{HOME}/.cache/d200/claude_oauth_usage.json"
 BLOCK = timedelta(hours=5)
 LOOKBACK_DAYS = 8
 
@@ -58,8 +59,6 @@ class ClaudeUsage:
     five_hour: Window = field(default_factory=Window)  # statusline 스냅샷 있을 때만
     seven_day: Window = field(default_factory=Window)
     model_limits: list[ModelWindow] = field(default_factory=list)
-    extra_usage_enabled: bool | None = None
-    extra_usage_percent: float | None = None
 
 
 @dataclass
@@ -71,13 +70,17 @@ class CodexUsage:
     primary_window_min: int | None = None
     model_limits: list[ModelWindow] = field(default_factory=list)
     credits: str | None = None
-    credits_enabled: bool | None = None
     updated: datetime | None = None
 
 
 # 파일별 파싱 결과 캐시: path -> (mtime, size, records)
 _cache: dict[str, tuple[float, int, list]] = {}
 _remote_claude_cache: dict[str, tuple[float, dict | None]] = {}
+_claude_live_cache: tuple[float, ClaudeUsage] | None = None
+_codex_live_cache: tuple[float, CodexUsage] | None = None
+LIVE_CACHE_SEC = 15 * 60
+LIVE_REFRESH_SEC = 5 * 60
+_claude_live_retry_at = 0.0
 
 
 def _recent_files(pattern: str) -> list[str]:
@@ -261,21 +264,31 @@ def parse_claude_limits(payload: dict) -> ClaudeUsage:
         window = _window(payload.get(key), "utilization", "resets_at")
         if name.lower() not in seen and window.used_percent is not None:
             out.model_limits.append(ModelWindow(name, window, 7 * 24 * 60))
-    extra = payload.get("extra_usage")
-    if isinstance(extra, dict):
-        out.extra_usage_enabled = bool(extra.get("is_enabled"))
-        try:
-            value = extra.get("utilization")
-            out.extra_usage_percent = float(value) if value is not None else None
-        except (OverflowError, TypeError, ValueError):
-            pass
     return out
 
 
 def claude_live() -> ClaudeUsage | None:
-    """Claude Code OAuth 사용량 API에서 전체·상위 모델 한도를 조회한다. 실패하면 None."""
+    """Claude Code OAuth 사용량 API. 일시 실패하면 마지막 성공값을 15분간 유지한다."""
     import ssl
     import urllib.request
+
+    global _claude_live_cache, _claude_live_retry_at
+    now = time.monotonic()
+    if _claude_live_cache and now - _claude_live_cache[0] < LIVE_REFRESH_SEC:
+        return _claude_live_cache[1]
+    if _claude_live_cache is None:
+        try:
+            if time.time() - os.path.getmtime(CLAUDE_LIVE_STATUS) < LIVE_CACHE_SEC:
+                with open(CLAUDE_LIVE_STATUS, encoding="utf-8") as fp:
+                    cached_payload = json.load(fp)
+                cached = parse_claude_limits(cached_payload)
+                _claude_live_cache = (now, cached)
+                return cached
+        except Exception:
+            pass
+    if now < _claude_live_retry_at:
+        return (_claude_live_cache[1] if _claude_live_cache and
+                now - _claude_live_cache[0] < LIVE_CACHE_SEC else None)
 
     try:
         import certifi
@@ -295,9 +308,19 @@ def claude_live() -> ClaudeUsage | None:
         with urllib.request.urlopen(req, timeout=8,
                                     context=ssl.create_default_context(cafile=certifi.where())) as response:
             payload = json.loads(response.read())
-        return parse_claude_limits(payload) if isinstance(payload, dict) else None
+        result = parse_claude_limits(payload) if isinstance(payload, dict) else None
+        if result is not None:
+            _claude_live_cache = (time.monotonic(), result)
+            os.makedirs(os.path.dirname(CLAUDE_LIVE_STATUS), exist_ok=True)
+            temporary = f"{CLAUDE_LIVE_STATUS}.{os.getpid()}.tmp"
+            with open(temporary, "w", encoding="utf-8") as fp:
+                json.dump(payload, fp, ensure_ascii=False)
+            os.replace(temporary, CLAUDE_LIVE_STATUS)
+        return result
     except Exception:
-        return None
+        _claude_live_retry_at = time.monotonic() + 60
+        return (_claude_live_cache[1] if _claude_live_cache and
+                time.monotonic() - _claude_live_cache[0] < LIVE_CACHE_SEC else None)
 
 
 def _parse_codex_file(path: str) -> list[tuple]:
@@ -396,7 +419,6 @@ def parse_codex_limits(payload: dict) -> CodexUsage:
     if isinstance(credits, dict):
         balance = credits.get("balance")
         out.credits = "무제한" if credits.get("unlimited") else (str(balance) if balance is not None else None)
-        out.credits_enabled = bool(credits.get("unlimited") or credits.get("has_credits"))
     return out
 
 
@@ -407,6 +429,8 @@ def codex_live() -> CodexUsage | None:
     """
     import ssl
     import urllib.request
+
+    global _codex_live_cache
 
     try:
         import certifi
@@ -425,10 +449,12 @@ def codex_live() -> CodexUsage | None:
         with urllib.request.urlopen(req, timeout=8, context=ctx) as r:
             d = json.loads(r.read())
     except Exception:
-        return None
+        return (_codex_live_cache[1] if _codex_live_cache and
+                time.monotonic() - _codex_live_cache[0] < LIVE_CACHE_SEC else None)
 
     c = parse_codex_limits(d)
     c.updated = datetime.now(timezone.utc)
+    _codex_live_cache = (time.monotonic(), c)
     return c
 
 

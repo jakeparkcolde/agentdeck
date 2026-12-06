@@ -1,8 +1,13 @@
 """Provider-specific upper-model quota parsing."""
 
+import json
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
+import usage
 from usage import parse_claude_limits, parse_codex_limits
 
 
@@ -21,7 +26,6 @@ class ClaudeModelLimitTests(unittest.TestCase):
                 "percent_precise": 48.8,
                 "resets_at": "2030-01-07T00:00:00Z",
             }],
-            "extra_usage": {"is_enabled": True, "utilization": 12.5},
         })
 
         self.assertEqual(result.five_hour.used_percent, 12.5)
@@ -30,7 +34,6 @@ class ClaudeModelLimitTests(unittest.TestCase):
         model = result.model_limits[0]
         self.assertEqual((model.name, model.window.used_percent, model.window.resets_at, model.window_minutes),
                          ("Fable", 48.8, RESET, 10080))
-        self.assertEqual((result.extra_usage_enabled, result.extra_usage_percent), (True, 12.5))
 
     def test_uses_legacy_top_level_limit_without_duplicating_scoped_model(self):
         result = parse_claude_limits({
@@ -46,6 +49,28 @@ class ClaudeModelLimitTests(unittest.TestCase):
 
         self.assertEqual([(m.name, m.window.used_percent) for m in result.model_limits],
                          [("Opus", 42), ("Sonnet", 17)])
+
+    def test_recent_disk_snapshot_avoids_repeated_oauth_request(self):
+        snapshot = Path(tempfile.mkdtemp()) / "claude_oauth_usage.json"
+        snapshot.write_text(json.dumps({
+            "limits": [{
+                "kind": "weekly_scoped",
+                "scope": {"model": {"display_name": "Fable"}},
+                "percent": 48.8,
+                "resets_at": "2030-01-07T00:00:00Z",
+            }],
+        }), encoding="utf-8")
+        usage._claude_live_cache = None
+        usage._claude_live_retry_at = 0
+        self.addCleanup(setattr, usage, "_claude_live_cache", None)
+        self.addCleanup(setattr, usage, "_claude_live_retry_at", 0)
+
+        with patch.object(usage, "CLAUDE_LIVE_STATUS", str(snapshot)), \
+             patch("urllib.request.urlopen") as request:
+            result = usage.claude_live()
+
+        request.assert_not_called()
+        self.assertEqual([(m.name, m.window.used_percent) for m in result.model_limits], [("Fable", 48.8)])
 
 
 class CodexModelLimitTests(unittest.TestCase):
@@ -89,7 +114,7 @@ class CodexModelLimitTests(unittest.TestCase):
         model = result.model_limits[0]
         self.assertEqual((model.name, model.window.used_percent, model.window.resets_at, model.window_minutes),
                          ("gpt-5.3-codex-spark", 70, RESET, 10080))
-        self.assertEqual((result.credits_enabled, result.credits), (True, "12.50"))
+        self.assertEqual(result.credits, "12.50")
 
 
 if __name__ == "__main__":

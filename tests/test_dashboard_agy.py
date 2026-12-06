@@ -63,6 +63,10 @@ class DashboardQuotaTests(unittest.TestCase):
                          ("75%", "CLAUDE FBL", "51%"))
         self.assertEqual((grid[3].title, grid[7].header, grid[7].title),
                          ("96%", "CODEX SPRK", "30%"))
+        self.assertEqual((grid[6].header, grid[6].title, grid[6].sub),
+                         ("CLAUDE API 크레딧", "-", "연결 필요"))
+        self.assertEqual((grid[8].header, grid[8].title, grid[8].sub),
+                         ("CODEX API 크레딧", "-", "연결 필요"))
         self.assertTrue(grid[5].sub.startswith("리셋 "))
         self.assertTrue(grid[7].sub.startswith("리셋 "))
 

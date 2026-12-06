@@ -147,8 +147,6 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         if live.seven_day.used_percent is not None:
             cu.seven_day = live.seven_day
         cu.model_limits = live.model_limits
-        cu.extra_usage_enabled = live.extra_usage_enabled
-        cu.extra_usage_percent = live.extra_usage_percent
     xu = f_codex.result() or codex_usage()
     ag = f_agy.result()
 
@@ -172,29 +170,20 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
 
     claude_model = min(claude.model_limits, key=lambda item: item[1].remaining
                        if item[1].remaining is not None else 2, default=None)
-    extra_title = "켜짐" if cu.extra_usage_enabled is True else ("꺼짐" if cu.extra_usage_enabled is False else "-")
-    claude_extra = (QuotaSlot("추가 사용", lim(cu.extra_usage_percent, None, timedelta(days=30)),
-                              sub="사용량 크레딧")
-                    if cu.extra_usage_percent is not None else
-                    QuotaSlot("추가 사용", title=extra_title,
-                              sub="사용량 크레딧" if cu.extra_usage_enabled is not None else "정보 없음"))
     claude.detail_slots = [
         QuotaSlot("5H", claude.five), QuotaSlot("주간", claude.week),
         QuotaSlot(claude_model[0], claude_model[1], show_reset=True) if claude_model else
         QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
-        claude_extra,
+        QuotaSlot("API 크레딧", title="-", sub="연결 필요"),
     ]
 
     codex_model = min(codex.model_limits, key=lambda item: item[1].remaining
                       if item[1].remaining is not None else 2, default=None)
-    credit_title = (xu.credits if xu.credits_enabled is True else
-                    ("꺼짐" if xu.credits_enabled is False else "-"))
     codex.detail_slots = [
         QuotaSlot("5H", codex.five), QuotaSlot("주간", codex.week),
         QuotaSlot(codex_model[0], codex_model[1], show_reset=True) if codex_model else
         QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
-        QuotaSlot("크레딧", title=credit_title or "-",
-                  sub="추가 사용 잔액" if xu.credits_enabled is not None else "정보 없음"),
+        QuotaSlot("API 크레딧", title="-", sub="연결 필요"),
     ]
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
