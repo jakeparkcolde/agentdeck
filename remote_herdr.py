@@ -78,8 +78,8 @@ class Workspace:
 
     @property
     def focus_target(self) -> str | None:
-        """눌렀을 때 보여줄 터미널: 결정 필요 > 완료 알림 > 작업 중."""
-        return (self.attention_terms or self.done_terms or self.working_terms or [None])[0]
+        """눌렀을 때 보여줄 터미널: 결정 필요 > 작업 중 > 완료 알림."""
+        return (self.attention_terms or self.working_terms or self.done_terms or [None])[0]
 
     def add(self, term: str, app: str | None, status: str | None, top: bool = True,
             subs: list[str] | None = None, pane: str | None = None, alert_token: str = "") -> None:

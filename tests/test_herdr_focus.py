@@ -52,6 +52,18 @@ class HookRecordTest(unittest.TestCase):
 
 
 class FocusTest(unittest.TestCase):
+    def test_working_agent_is_focused_before_completed_agent(self):
+        import hook_agents
+        from remote_herdr import Workspace
+
+        ws = Workspace("mixed")
+        ws.add("done", "codex", "done")
+        ws.add("working", "claude-code", "working")
+        with mock.patch.object(hook_agents, "focus_session", return_value=True) as focus:
+            self.assertTrue(hook_agents.focus(ws))
+        focus.assert_called_once_with("working")
+        self.assertEqual(ws.focus_target, "working")
+
     def test_press_focuses_agent_in_herdr(self):
         """Herdr 세션: agent.focus 로 그 에이전트를 보여 주고 Herdr 창을 앞으로. 다른 이동 방법은 쓰지 않는다."""
         import hook_agents
