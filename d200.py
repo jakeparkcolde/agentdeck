@@ -95,6 +95,7 @@ class DeviceProfile:
     wide_press_restore: bool = False
 
 
+KEEPALIVE_LATE = 2  # keepalive 간격이 이 배수 넘게 벌어지면 로그에 남긴다
 WIDE_INDEX = 13  # 넓은 칸(3_2) 버튼 번호
 WIDE_RESTORE_DELAY = 0.08  # 넓은 칸 입력 뒤 되돌리기까지 (펌웨어가 모드 전환을 끝낼 틈)
 
@@ -648,7 +649,14 @@ class D200:
         kind, every = self.profile.keepalive, self.profile.keepalive_sec
         if kind == "off":
             return
+        last = time.monotonic()
         while not self._stop.wait(every):
+            now = time.monotonic()
+            if now - last >= every * KEEPALIVE_LATE and self.dev is not None:
+                # 이 프로세스가 밀렸다 (PC 가 바쁨 · 절전에서 깨어남). 너무 늦으면 덱이 자기 화면으로 돌아간다 → 원인을 찾을 수 있게 남긴다
+                _log(t(f"keepalive 가 {now - last - every:.0f}초 늦었어요",
+                       f"keepalive was {now - last - every:.0f}s late"))
+            last = now
             try:
                 if kind == "small_window":
                     self.set_small_window(int(self._small.split("|")[0]))

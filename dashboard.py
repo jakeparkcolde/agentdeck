@@ -1083,6 +1083,9 @@ class Dashboard:
 
 
 def main() -> None:
+    import platform_compat
+
+    platform_compat.ensure_normal_priority()  # Windows 작업 스케줄러가 낮춰 띄워도 keepalive 가 밀리지 않게
     try:
         dash = Dashboard()
     except RuntimeError as e:  # 장치 미연결: launchd 가 잠시 후 다시 시도
