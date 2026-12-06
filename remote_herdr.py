@@ -78,8 +78,8 @@ class Workspace:
 
     @property
     def focus_target(self) -> str | None:
-        """눌렀을 때 보여줄 터미널: 결정 필요 > 작업 중 > 완료 알림."""
-        return (self.attention_terms or self.working_terms or self.done_terms or [None])[0]
+        """눌렀을 때 보여줄 터미널: 결정 필요 > 완료 알림 > 작업 중."""
+        return (self.attention_terms or self.done_terms or self.working_terms or [None])[0]
 
     def add(self, term: str, app: str | None, status: str | None, top: bool = True,
             subs: list[str] | None = None, pane: str | None = None, alert_token: str = "") -> None:
@@ -389,7 +389,7 @@ def unzoom_pane(pane: str) -> bool:
 
 
 def tab_cycle(ws: Workspace) -> list[str]:
-    """반복 누름 순서: 우선 대상(결정 필요 > 작업 중)이 있는 탭부터, 이후 창의 탭 순서대로."""
+    """반복 누름 순서: 우선 대상(결정 필요 > 완료 > 작업 중)이 있는 탭부터, 이후 창의 탭 순서대로."""
     first = ws.term_tab.get(ws.focus_target or "")
     if first in ws.tabs:
         i = ws.tabs.index(first)
@@ -400,7 +400,7 @@ def tab_cycle(ws: Workspace) -> list[str]:
 def focus(ws: Workspace, step: int = 0) -> bool:
     """Herdr 창을 앞으로 가져오고 해당 스페이스를 보여준다.
 
-    step 0: 우선 대상 에이전트(결정 필요 > 작업 중), 없으면 스페이스
+    step 0: 우선 대상 에이전트(결정 필요 > 완료 > 작업 중), 없으면 스페이스
     step n: 같은 칸을 n 번 더 누름 → 스페이스의 탭을 순서대로 순환
     """
     if AGENT_SOURCE == "hooks":

@@ -52,17 +52,21 @@ class HookRecordTest(unittest.TestCase):
 
 
 class FocusTest(unittest.TestCase):
-    def test_working_agent_is_focused_before_completed_agent(self):
+    def test_newest_completed_agent_is_focused_before_working_agent(self):
         import hook_agents
         from remote_herdr import Workspace
 
         ws = Workspace("mixed")
-        ws.add("done", "codex", "done")
+        ws.add("older-done", "codex", "done")
+        ws.add("newer-done", "codex", "done")
         ws.add("working", "claude-code", "working")
-        with mock.patch.object(hook_agents, "focus_session", return_value=True) as focus:
+        sessions = {"older-done": {"updated": 10}, "newer-done": {"updated": 20},
+                    "working": {"updated": 30}}
+        with mock.patch.dict(hook_agents._sessions, sessions, clear=True), \
+                mock.patch.object(hook_agents, "focus_session", return_value=True) as focus:
             self.assertTrue(hook_agents.focus(ws))
-        focus.assert_called_once_with("working")
-        self.assertEqual(ws.focus_target, "working")
+        focus.assert_called_once_with("newer-done")
+        self.assertEqual(ws.focus_target, "older-done")  # Herdr 직접 모드는 원래 창 순서, 훅 모드는 updated 우선
 
     def test_press_focuses_agent_in_herdr(self):
         """Herdr 세션: agent.focus 로 그 에이전트를 보여 주고 Herdr 창을 앞으로. 다른 이동 방법은 쓰지 않는다."""
