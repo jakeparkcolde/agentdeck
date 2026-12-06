@@ -201,6 +201,24 @@ class HerdrSessionsTest(unittest.TestCase):
         self.assertEqual(sessions["local:codex-main"]["status"], "working")
         self.assertEqual(next(w for w in state.workspaces if w.name == "target").working, 1)
 
+    def test_herdr_space_beats_process_cwd_and_completed_ghost_is_removed(self):
+        terms = [{"address": "t1c", "agent": "codex", "cwd": "C:\\work\\VulnLedger",
+                  "status": "working", "where": "brushknight-agentdeck / 1"}]
+        hooks = [
+            {"id": "brush", "agent": "codex", "status": "done", "project": "brushknight-agentdeck",
+             "cwd": "C:\\work\\brushknight-agentdeck", "pid": 900, "herdr_terminal": "stale",
+             "app": "herdr", "platform": "win32", "top": True},
+            {"id": "vuln", "agent": "codex", "status": "done", "project": "VulnLedger",
+             "cwd": "C:\\work\\VulnLedger", "pid": 900, "herdr_terminal": "stale",
+             "app": "herdr", "platform": "win32", "top": True},
+        ]
+        with mock.patch.object(self, "TERMS", terms):
+            state, sessions, _ = self.run_state(hooks)
+        self.assertEqual(sessions["local:brush"]["herdr_terminal"], "t1c")
+        self.assertEqual(sessions["local:brush"]["status"], "working")
+        self.assertNotIn("local:vuln", sessions)
+        self.assertNotIn("VulnLedger", {w.name for w in state.workspaces})
+
     def test_off_and_remote_only(self):
         _, sessions, ls = self.run_state([], enabled=False)
         self.assertEqual(sessions, {})

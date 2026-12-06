@@ -128,6 +128,7 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     if not HERDR_SESSIONS:
         return []
     local = [d for d in items if d.get("_ssh") is None]
+    herdr_hook_ids = {id(d) for d in local if d.get("herdr_terminal") or d.get("app") == "herdr"}
     terminals = [t for t in remote_herdr.local_terminals() if t.get("agent") in remote_herdr.AGENTS]
 
     def space_of(t: dict) -> str:
@@ -147,7 +148,7 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     for d in local:
         addr = d.get("herdr_terminal")
         current = terminal_by_addr.get(addr)
-        if not current or (current.get("agent") == d.get("agent") and same_context(d, current)):
+        if current and current.get("agent") == d.get("agent") and same_context(d, current):
             continue
         alternatives = [t for t in terminals if t["address"] != addr
                         and t.get("agent") == d.get("agent") and same_context(d, t)]
@@ -163,9 +164,13 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
         exact = [d for d in local if id(d) not in matched and d.get("herdr_terminal") == addr]
         by_pid = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
                   and pid and int(d.get("pid") or 0) == pid]
-        contextual = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
-                      and bool(d.get("top", True)) and d.get("agent") == agent and same_context(d, t)]
-        candidates = exact or by_pid or (contextual if len(contextual) == 1 else [])
+        by_project = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
+                      and bool(d.get("top", True)) and d.get("agent") == agent
+                      and space_of(t) and d.get("project") == space_of(t)]
+        by_cwd = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
+                  and bool(d.get("top", True)) and d.get("agent") == agent and same_context(d, t)]
+        candidates = exact or by_pid or (by_project if len(by_project) == 1 else []) \
+            or (by_cwd if not by_project and len(by_cwd) == 1 else [])
         if candidates:
             best = max(candidates, key=lambda d: (bool(d.get("top", True)), float(d.get("updated") or 0)))
             best["herdr_terminal"] = addr
@@ -181,6 +186,13 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
             "herdr_terminal": addr, "top": not t.get("name") and not t.get("parent"),
             "started": 0, "_ssh": None, "_herdr_only": True,
         })
+    # Codex desktop conversations share one long-lived process.  A completed
+    # hook record whose claimed Herdr terminal no longer maps to a live agent
+    # would otherwise survive for 24 hours as a ghost idle project.
+    stale_ids = {id(d) for d in local if id(d) in herdr_hook_ids and id(d) not in matched
+                 and d.get("status") in (None, "idle", "done")}
+    if stale_ids:
+        items[:] = [d for d in items if id(d) not in stale_ids]
     for addr in [a for a in _herdr_pids if a not in live]:
         _herdr_pids.pop(addr, None)
     return out
