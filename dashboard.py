@@ -166,17 +166,6 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
                 model_limits=models(xu.model_limits))
     if xu.secondary.used_percent is not None:
         codex.five = lim(xu.secondary.used_percent, xu.secondary.resets_at, W5)
-    for model in (claude, codex):
-        for note_attr, scoped_limits in (
-            ("five_note", ((label, limit) for label, limit in model.model_limits
-                           if limit.window < timedelta(days=1))),
-            ("week_note", ((label, limit) for label, limit in model.model_limits
-                           if limit.window >= timedelta(days=1))),
-        ):
-            scoped = min((item for item in scoped_limits if item[1].remaining is not None),
-                         key=lambda item: item[1].remaining, default=None)
-            if scoped:
-                setattr(model, note_attr, f"{scoped[0]} {pct(scoped[1].remaining)}")
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
         out.append(codex)

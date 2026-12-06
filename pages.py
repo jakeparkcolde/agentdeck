@@ -44,7 +44,6 @@ class LLM:
     extra: str = ""  # 예: 크레딧
     login: bool = False  # 로그인이 풀려 한도를 못 읽는 상태 (칸을 길게 누르면 로그인 창)
     bars: list[tuple] | None = None
-    five_note: str = ""
     week_note: str = ""
 
     def binding(self) -> Limit | None:
@@ -309,10 +308,25 @@ def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict
                 p[idx] = Button(header=f"{m.name.split()[0]} {label}", title="-", sub="없음", bg=BG, accent=m.color)
             else:
                 fc = forecast(lim, now, waste=attr == "week")  # 5H 는 금방 리셋되니 "다 못 씀"은 안 봄
+                scoped = min(((name, model_lim) for name, model_lim in m.model_limits
+                              if (model_lim.window < timedelta(days=1)) == (attr == "five")
+                              and model_lim.remaining is not None),
+                             key=lambda item: item[1].remaining, default=None)
+                if scoped:
+                    model_name, model_lim = scoped
+                    model_fc = forecast(model_lim, now, waste=attr == "week")
+                    fast = [item for item in (fc, model_fc) if item and item.kind == "fast"]
+                    fc = min(fast, key=lambda item: item.hours or 0) if fast else (fc or model_fc)
+                    p[idx] = warn_fill(Button(
+                        header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
+                        sub=f"리셋 {until(model_lim.reset, now)}", bg=BG, accent=m.color,
+                        bars=[(model_name, model_lim.remaining, color_for(model_lim.remaining),
+                               pct(model_lim.remaining))]), fc)
+                    p[idx].accent = m.color
+                    continue
                 sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
-                note = m.five_note if attr == "five" else m.week_note
-                if note:
-                    sub = f"{note} · {sub}"
+                if attr == "week" and m.week_note:
+                    sub = f"{m.week_note} · {sub}"
                 p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
                                           sub=sub, bg=BG,
                                           accent=m.color, ratio=lim.remaining), fc)

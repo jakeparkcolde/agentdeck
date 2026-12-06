@@ -59,8 +59,12 @@ class DashboardQuotaTests(unittest.TestCase):
         self.assertEqual((self.pages.llm_tile(llms[0]).title, self.pages.llm_tile(llms[1]).title),
                          ("51%", "30%"))
         grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc))
-        self.assertIn("FBL 51%", grid[5].sub)
-        self.assertIn("SPRK 30%", grid[1].sub)
+        self.assertEqual((grid[5].title, grid[5].bars[0][0], grid[5].bars[0][3]),
+                         ("75%", "FBL", "51%"))
+        self.assertEqual((grid[1].title, grid[1].bars[0][0], grid[1].bars[0][3]),
+                         ("97%", "SPRK", "30%"))
+        self.assertTrue(grid[5].sub.startswith("리셋 "))
+        self.assertTrue(grid[1].sub.startswith("리셋 "))
 
     def test_fixture_reaches_dashboard_showing_tightest_group(self):
         payload = json.loads((Path(__file__).parent / "fixtures/agy_quota.json").read_text())
