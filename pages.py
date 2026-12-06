@@ -4,7 +4,7 @@
   - 버튼 10/12 로 페이지 넘김, 11 은 즉시 갱신(길게 누르면 밝기 등 추후 확장)
 
 페이지 1 · 요약      : LLM 당 한 칸(남은 % + 5H/주간 미니 게이지), 페이스, 추천, 스튜디오 요약
-페이지 2 · 한도 그리드 : 열=LLM, 1줄=5H, 2줄=주간 (2줄 구성)
+페이지 2 · 한도 그리드 : 공급자마다 2×2 네 칸, 한 화면에 두 공급자
 페이지 3 · 스튜디오    : Herdr 스튜디오 프로젝트/에이전트 현황
 """
 
@@ -35,6 +35,17 @@ class Limit:
 
 
 @dataclass
+class QuotaSlot:
+    """공급자 상세 화면의 한 칸. limit 이 없으면 title/sub 상태 문구를 표시한다."""
+
+    label: str
+    limit: Limit | None = None
+    title: str | None = None
+    sub: str = ""
+    show_reset: bool = False
+
+
+@dataclass
 class LLM:
     name: str
     color: str
@@ -45,6 +56,7 @@ class LLM:
     login: bool = False  # 로그인이 풀려 한도를 못 읽는 상태 (칸을 길게 누르면 로그인 창)
     bars: list[tuple] | None = None
     week_note: str = ""
+    detail_slots: list[QuotaSlot] = field(default_factory=list)
 
     def binding(self) -> Limit | None:
         """더 빡빡한(남은 게 적은) 창."""
@@ -285,52 +297,67 @@ def credit_tiles(name: str, color: str, d: dict, now: datetime) -> tuple[Button,
     return top, bottom
 
 
-def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict]] | None = None) -> dict[int, Button]:
-    """LLM 한 개당 한 열(5H/주간), 그 뒤에 웹 크레딧 서비스 한 개당 한 열."""
-    p: dict[int, Button] = {}
-    for k, (name, color, d) in enumerate(credits or []):
-        col = len(llms) + k
-        if col < 5:
-            p[col], p[5 + col] = credit_tiles(name, color, d, now)
-    for col in range(5):
-        if col in p:
-            continue
-        m = llms[col] if col < len(llms) else None
-        for row, attr, label in ((0, "five", "5H"), (1, "week", "주간")):
-            idx = row * 5 + col
-            if m is None:
-                p[idx] = Button(bg=BG)
-                continue
-            lim: Limit | None = getattr(m, attr)
-            if m.login:
-                p[idx] = login_tile(f"{m.name.split()[0]} {label}")
-            elif lim is None or lim.remaining is None:
-                p[idx] = Button(header=f"{m.name.split()[0]} {label}", title="-", sub="없음", bg=BG, accent=m.color)
-            else:
-                fc = forecast(lim, now, waste=attr == "week")  # 5H 는 금방 리셋되니 "다 못 씀"은 안 봄
-                scoped = min(((name, model_lim) for name, model_lim in m.model_limits
-                              if (model_lim.window < timedelta(days=1)) == (attr == "five")
-                              and model_lim.remaining is not None),
-                             key=lambda item: item[1].remaining, default=None)
-                if scoped:
-                    model_name, model_lim = scoped
-                    model_fc = forecast(model_lim, now, waste=attr == "week")
-                    fast = [item for item in (fc, model_fc) if item and item.kind == "fast"]
-                    fc = min(fast, key=lambda item: item.hours or 0) if fast else (fc or model_fc)
-                    p[idx] = warn_fill(Button(
-                        header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
-                        sub=f"리셋 {until(model_lim.reset, now)}", bg=BG, accent=m.color,
-                        bars=[(model_name, model_lim.remaining, color_for(model_lim.remaining),
-                               pct(model_lim.remaining))]), fc)
-                    p[idx].accent = m.color
-                    continue
-                sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
-                if attr == "week" and m.week_note:
-                    sub = f"{m.week_note} · {sub}"
-                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
-                                          sub=sub, bg=BG,
-                                          accent=m.color, ratio=lim.remaining), fc)
-                p[idx].accent = m.color
+def _detail_slots(m: LLM) -> list[QuotaSlot]:
+    """항상 네 칸. 구형 호출자는 기본 두 창과 모델 창으로 자동 구성한다."""
+    if m.detail_slots:
+        slots = list(m.detail_slots[:4])
+    else:
+        models = sorted(m.model_limits, key=lambda item: item[1].remaining if item[1].remaining is not None else 2)
+        slots = [QuotaSlot("5H", m.five), QuotaSlot("주간", m.week)]
+        slots += [QuotaSlot(name, lim) for name, lim in models[:2]]
+    while len(slots) < 4:
+        slots.append(QuotaSlot("추가 한도", title="-", sub="없음"))
+    return slots
+
+
+def _quota_tile(provider: str, color: str, slot: QuotaSlot, now: datetime, login: bool = False) -> Button:
+    header = f"{provider.split()[0]} {slot.label}"
+    if login:
+        return login_tile(header)
+    lim = slot.limit
+    if lim is None or lim.remaining is None:
+        return Button(header=header, title=slot.title or "-", sub=slot.sub or "없음", bg=BG, accent=color)
+    fc = forecast(lim, now, waste=lim.window >= timedelta(days=1))
+    sub = slot.sub or (f"리셋 {until(lim.reset, now)}" if slot.show_reset or not fc else forecast_text(fc))
+    tile = warn_fill(Button(header=header, title=pct(lim.remaining), sub=sub, bg=BG,
+                            accent=color, ratio=lim.remaining), fc)
+    tile.accent = color
+    return tile
+
+
+def quota_page_count(llms: list[LLM], credits: list[tuple[str, str, dict]] | None = None) -> int:
+    """한 화면에 두 공급자씩 표시한다."""
+    return max(1, (len(llms) + len(credits or []) + 1) // 2)
+
+
+def _credit_slots(name: str, color: str, d: dict, now: datetime) -> tuple[str, str, list[QuotaSlot]]:
+    top, bottom = credit_tiles(name, color, d, now)
+    return name, color, [
+        QuotaSlot("크레딧", title=top.title, sub=top.sub),
+        QuotaSlot("요금제", title=bottom.title, sub=bottom.sub),
+        QuotaSlot("추가 한도", title="-", sub="없음"),
+        QuotaSlot("상태", title="정상" if d else "-", sub="웹에서 수집" if d else "확인 전"),
+    ]
+
+
+def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict]] | None = None,
+              page: int = 0) -> dict[int, Button]:
+    """공급자당 2×2 네 칸. 세 번째 공급자부터는 오른쪽 이전/다음 칸으로 넘긴다."""
+    providers: list[tuple[str, str, list[QuotaSlot], bool]] = [
+        (m.name, m.color, _detail_slots(m), m.login) for m in llms
+    ]
+    providers += [(*_credit_slots(name, color, data, now), False) for name, color, data in credits or []]
+    pages = quota_page_count(llms, credits)
+    page %= pages
+    shown = providers[page * 2:page * 2 + 2]
+    positions = ((0, 1, 5, 6), (2, 3, 7, 8))
+    p = {i: Button(bg=BG) for i in range(10)}
+    for (name, color, slots, login), indexes in zip(shown, positions):
+        for slot, idx in zip(slots, indexes):
+            p[idx] = _quota_tile(name, color, slot, now, login)
+    if pages > 1:
+        p[4] = Button(header="이전 공급자", title="◀", sub=f"{page + 1}/{pages}", bg=NAV_BG, accent=DIM)
+        p[9] = Button(header="다음 공급자", title="▶", sub=f"{page + 1}/{pages}", bg=NAV_BG, accent=DIM)
     return p
 
 

@@ -59,12 +59,12 @@ class DashboardQuotaTests(unittest.TestCase):
         self.assertEqual((self.pages.llm_tile(llms[0]).title, self.pages.llm_tile(llms[1]).title),
                          ("51%", "30%"))
         grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc))
-        self.assertEqual((grid[5].title, grid[5].bars[0][0], grid[5].bars[0][3]),
-                         ("75%", "FBL", "51%"))
-        self.assertEqual((grid[1].title, grid[1].bars[0][0], grid[1].bars[0][3]),
-                         ("97%", "SPRK", "30%"))
+        self.assertEqual((grid[1].title, grid[5].header, grid[5].title),
+                         ("75%", "CLAUDE FBL", "51%"))
+        self.assertEqual((grid[3].title, grid[7].header, grid[7].title),
+                         ("96%", "CODEX SPRK", "30%"))
         self.assertTrue(grid[5].sub.startswith("리셋 "))
-        self.assertTrue(grid[1].sub.startswith("리셋 "))
+        self.assertTrue(grid[7].sub.startswith("리셋 "))
 
     def test_fixture_reaches_dashboard_showing_tightest_group(self):
         payload = json.loads((Path(__file__).parent / "fixtures/agy_quota.json").read_text())
@@ -75,8 +75,9 @@ class DashboardQuotaTests(unittest.TestCase):
         self.assertEqual(agy.five.remaining, 0.0)
         self.assertEqual(agy.week.remaining, .75)
         self.assertEqual(agy.week.reset.isoformat(), "2030-01-07T12:00:00+00:00")
-        grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc))
-        self.assertEqual((grid[2].title, grid[7].title), ("0%", "75%"))
+        grid = self.pages.page_grid(llms, datetime(2030, 1, 1, tzinfo=timezone.utc), page=1)
+        self.assertEqual((grid[0].title, grid[1].title), ("0%", "75%"))
+        self.assertEqual((grid[4].title, grid[9].title), ("◀", "▶"))
 
     def test_exhausted_quota_remains_zero_in_summary_and_grid(self):
         payload = {"status": "SUCCESS", "command": {"data": {"groups": [
@@ -84,17 +85,17 @@ class DashboardQuotaTests(unittest.TestCase):
                 {"window": "5h", "remaining_fraction": 0},
                 {"window": "weekly", "remaining_fraction": .75}]}]}}}
         llms = self.collect(remote_agy.parse_quota(payload))
-        grid = self.pages.page_grid(llms, datetime.now(timezone.utc))
-        self.assertEqual(grid[2].title, "0%")
-        self.assertEqual(grid[2].ratio, 0)
+        grid = self.pages.page_grid(llms, datetime.now(timezone.utc), page=1)
+        self.assertEqual(grid[0].title, "0%")
+        self.assertEqual(grid[0].ratio, 0)
         self.assertEqual(self.pages.llm_tile(llms[2]).title, "0%")
 
     def test_unavailable_quota_displays_placeholder_instead_of_zero(self):
         llms = self.collect(None)
         self.assertIsNone(llms[2].five)
         self.assertIsNone(llms[2].week)
-        grid = self.pages.page_grid(llms, datetime.now(timezone.utc))
-        for index in (2, 7):
+        grid = self.pages.page_grid(llms, datetime.now(timezone.utc), page=1)
+        for index in (0, 1):
             self.assertEqual(grid[index].title, "-")
             self.assertIsNone(grid[index].ratio)
         self.assertEqual(self.pages.llm_tile(llms[2]).title, "-")
@@ -105,8 +106,8 @@ class DashboardQuotaTests(unittest.TestCase):
         self.assertTrue(llms[2].login)
         now = datetime(2029, 12, 31, tzinfo=timezone.utc)
         self.assertEqual(self.pages.llm_tile(llms[2]).title, "로그인")
-        grid = self.pages.page_grid(llms, now)
-        self.assertEqual((grid[2].title, grid[7].sub), ("로그인", "길게: 로그인"))
+        grid = self.pages.page_grid(llms, now, page=1)
+        self.assertEqual((grid[0].title, grid[6].sub), ("로그인", "길게: 로그인"))
         with patch.object(self.dashboard.remote_agy, "login_needed", False):
             self.assertFalse(self.collect(None)[2].login)
 
@@ -141,9 +142,10 @@ class DashboardQuotaTests(unittest.TestCase):
             self.assertEqual((icon.format, icon.size), ("PNG", (ICON, ICON)))
             icon.verify()
 
-        week = self.pages.page_grid(llms, now)[7]
-        self.assertEqual((week.header, week.title), ("AGY 주간", "83%"))
-        self.assertIn("3P 0%", week.sub)
+        detail = self.pages.page_grid(llms, now, page=1)
+        week, other_week = detail[1], detail[6]
+        self.assertEqual((week.header, week.title), ("AGY GEM 주간", "83%"))
+        self.assertEqual((other_week.header, other_week.title), ("AGY 3P 주간", "0%"))
         recommendation = self.pages.page_summary(llms, StudioState(False, []), now)[3]
         self.assertEqual((recommendation.header, recommendation.title, recommendation.sub),
                          ("지금 쓰기 좋은", "AGY", "여유 83%"))

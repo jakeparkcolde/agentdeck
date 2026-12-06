@@ -58,6 +58,8 @@ class ClaudeUsage:
     five_hour: Window = field(default_factory=Window)  # statusline 스냅샷 있을 때만
     seven_day: Window = field(default_factory=Window)
     model_limits: list[ModelWindow] = field(default_factory=list)
+    extra_usage_enabled: bool | None = None
+    extra_usage_percent: float | None = None
 
 
 @dataclass
@@ -69,6 +71,7 @@ class CodexUsage:
     primary_window_min: int | None = None
     model_limits: list[ModelWindow] = field(default_factory=list)
     credits: str | None = None
+    credits_enabled: bool | None = None
     updated: datetime | None = None
 
 
@@ -258,6 +261,14 @@ def parse_claude_limits(payload: dict) -> ClaudeUsage:
         window = _window(payload.get(key), "utilization", "resets_at")
         if name.lower() not in seen and window.used_percent is not None:
             out.model_limits.append(ModelWindow(name, window, 7 * 24 * 60))
+    extra = payload.get("extra_usage")
+    if isinstance(extra, dict):
+        out.extra_usage_enabled = bool(extra.get("is_enabled"))
+        try:
+            value = extra.get("utilization")
+            out.extra_usage_percent = float(value) if value is not None else None
+        except (OverflowError, TypeError, ValueError):
+            pass
     return out
 
 
@@ -385,6 +396,7 @@ def parse_codex_limits(payload: dict) -> CodexUsage:
     if isinstance(credits, dict):
         balance = credits.get("balance")
         out.credits = "무제한" if credits.get("unlimited") else (str(balance) if balance is not None else None)
+        out.credits_enabled = bool(credits.get("unlimited") or credits.get("has_credits"))
     return out
 
 

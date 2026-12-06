@@ -21,6 +21,7 @@ class ClaudeModelLimitTests(unittest.TestCase):
                 "percent_precise": 48.8,
                 "resets_at": "2030-01-07T00:00:00Z",
             }],
+            "extra_usage": {"is_enabled": True, "utilization": 12.5},
         })
 
         self.assertEqual(result.five_hour.used_percent, 12.5)
@@ -29,6 +30,7 @@ class ClaudeModelLimitTests(unittest.TestCase):
         model = result.model_limits[0]
         self.assertEqual((model.name, model.window.used_percent, model.window.resets_at, model.window_minutes),
                          ("Fable", 48.8, RESET, 10080))
+        self.assertEqual((result.extra_usage_enabled, result.extra_usage_percent), (True, 12.5))
 
     def test_uses_legacy_top_level_limit_without_duplicating_scoped_model(self):
         result = parse_claude_limits({
@@ -78,6 +80,7 @@ class CodexModelLimitTests(unittest.TestCase):
                     },
                 },
             }],
+            "credits": {"has_credits": True, "unlimited": False, "balance": "12.50"},
         })
 
         self.assertEqual(result.primary.used_percent, 4)
@@ -86,6 +89,7 @@ class CodexModelLimitTests(unittest.TestCase):
         model = result.model_limits[0]
         self.assertEqual((model.name, model.window.used_percent, model.window.resets_at, model.window_minutes),
                          ("gpt-5.3-codex-spark", 70, RESET, 10080))
+        self.assertEqual((result.credits_enabled, result.credits), (True, "12.50"))
 
 
 if __name__ == "__main__":

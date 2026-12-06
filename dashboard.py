@@ -20,8 +20,9 @@ from clock import render_clock, render_market, render_message, render_timer, ren
 from d200 import SMALL_BACKGROUND, Button, InputEvent
 from drivers import open_deck
 from machines import MachineStat, machine_stats
-from pages import (LLM, Limit, color_for, nav, nav_device, nav_worktrees, page_device, page_grid, page_machines,
-                   page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct)
+from pages import (LLM, Limit, QuotaSlot, color_for, nav, nav_device, nav_worktrees, page_device, page_grid,
+                   page_machines, page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct,
+                   quota_page_count)
 import market
 from aquarium import Aquarium
 from games import Games
@@ -146,6 +147,8 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         if live.seven_day.used_percent is not None:
             cu.seven_day = live.seven_day
         cu.model_limits = live.model_limits
+        cu.extra_usage_enabled = live.extra_usage_enabled
+        cu.extra_usage_percent = live.extra_usage_percent
     xu = f_codex.result() or codex_usage()
     ag = f_agy.result()
 
@@ -166,6 +169,33 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
                 model_limits=models(xu.model_limits))
     if xu.secondary.used_percent is not None:
         codex.five = lim(xu.secondary.used_percent, xu.secondary.resets_at, W5)
+
+    claude_model = min(claude.model_limits, key=lambda item: item[1].remaining
+                       if item[1].remaining is not None else 2, default=None)
+    extra_title = "켜짐" if cu.extra_usage_enabled is True else ("꺼짐" if cu.extra_usage_enabled is False else "-")
+    claude_extra = (QuotaSlot("추가 사용", lim(cu.extra_usage_percent, None, timedelta(days=30)),
+                              sub="사용량 크레딧")
+                    if cu.extra_usage_percent is not None else
+                    QuotaSlot("추가 사용", title=extra_title,
+                              sub="사용량 크레딧" if cu.extra_usage_enabled is not None else "정보 없음"))
+    claude.detail_slots = [
+        QuotaSlot("5H", claude.five), QuotaSlot("주간", claude.week),
+        QuotaSlot(claude_model[0], claude_model[1], show_reset=True) if claude_model else
+        QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
+        claude_extra,
+    ]
+
+    codex_model = min(codex.model_limits, key=lambda item: item[1].remaining
+                      if item[1].remaining is not None else 2, default=None)
+    credit_title = (xu.credits if xu.credits_enabled is True else
+                    ("꺼짐" if xu.credits_enabled is False else "-"))
+    codex.detail_slots = [
+        QuotaSlot("5H", codex.five), QuotaSlot("주간", codex.week),
+        QuotaSlot(codex_model[0], codex_model[1], show_reset=True) if codex_model else
+        QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
+        QuotaSlot("크레딧", title=credit_title or "-",
+                  sub="추가 사용 잔액" if xu.credits_enabled is not None else "정보 없음"),
+    ]
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
         out.append(codex)
@@ -196,6 +226,24 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         agy.five = Limit(five.remaining, five.reset, W5)
     if week:
         agy.week = Limit(week.remaining, week.reset, WEEK)
+    if week:
+        primary_label = _agy_label(week.group)
+        primary = groups[week.group]
+        others = [b for b in weekly if b.group != week.group]
+        other_week = min(others, key=lambda b: b.remaining, default=None)
+        other_label = _agy_label(other_week.group) if other_week else "추가"
+        other_group = groups[other_week.group] if other_week else {"5h": None, "weekly": None}
+
+        def agy_slot(label: str, bucket, window: timedelta) -> QuotaSlot:
+            return QuotaSlot(label, Limit(bucket.remaining, bucket.reset, window) if bucket else None,
+                             sub="" if bucket else "없음")
+
+        agy.detail_slots = [
+            agy_slot(f"{primary_label} 5H", primary["5h"], W5),
+            agy_slot(f"{primary_label} 주간", primary["weekly"], WEEK),
+            agy_slot(f"{other_label} 5H", other_group["5h"], W5),
+            agy_slot(f"{other_label} 주간", other_group["weekly"], WEEK),
+        ]
     return out + [agy]
 
 
@@ -222,6 +270,7 @@ class Dashboard:
         self.deck.on_connect = self.on_reconnect
         self.pool = LoggingPool(max_workers=8)
         self.page = 1
+        self.quota_page = 0  # 한도 화면: 공급자 두 개씩 묶은 내부 페이지
         self.brightness_idx = 2
         self.llms: list[LLM] = []
         self.studio = StudioState(False, [])
@@ -373,6 +422,10 @@ class Dashboard:
             else:
                 ok = remote_agy.open_login()
                 self.toast("AGY", ["터미널에서 로그인", "끝나면 agy 종료"] if ok else ["터미널을 못 열었어요"], "#7aa2f7", 6)
+        elif self.page == 2 and ev.index in (4, 9) and held < LONG_PRESS:
+            pages = quota_page_count(self.llms, self.quota_credits())
+            self.quota_page = (self.quota_page + (-1 if ev.index == 4 else 1)) % pages
+            self.render()
         elif ev.index == 10:
             self.page = PAGES if self.page in (HOME_PAGE, 1) else self.page - 1
             if self.page == AQUA_PAGE:
@@ -486,10 +539,15 @@ class Dashboard:
         """요약(1페이지)·한도(2페이지)에서 idx 칸이 '로그인 필요' 상태인 LLM 칸인지."""
         if idx >= 10:
             return False
-        col = idx % 5
-        if self.page == 1 and col >= 3:
-            return False
-        return col < len(self.llms) and self.llms[col].login
+        if self.page == 1:
+            col = idx % 5
+            return col < 3 and col < len(self.llms) and self.llms[col].login
+        local = 0 if idx in (0, 1, 5, 6) else (1 if idx in (2, 3, 7, 8) else None)
+        provider = self.quota_page * 2 + local if local is not None else len(self.llms)
+        return provider < len(self.llms) and self.llms[provider].login
+
+    def quota_credits(self) -> list[tuple[str, str, dict]]:
+        return [(name, color, data) for key, name, color in WEB_CREDITS if (data := web_credits.load(key))]
 
     def home_items(self) -> list[tuple[int, str, str, str, str]]:
         """(페이지, 이름, 설명, 아이콘, 색)"""
@@ -1055,7 +1113,9 @@ class Dashboard:
             if self.page == 1:
                 body = page_summary(self.llms, self.studio, now, self.blink_on, self.reset_pick)
             elif self.page == 2:
-                body = page_grid(self.llms, now, [(n, c, d) for k, n, c in WEB_CREDITS if (d := web_credits.load(k))])
+                credits = self.quota_credits()
+                self.quota_page %= quota_page_count(self.llms, credits)
+                body = page_grid(self.llms, now, credits, self.quota_page)
             elif self.page == 3:
                 body = page_studio(self.studio, self.blink_on, self.studio_row(), self.tower_meta)
             elif self.page == 4:
