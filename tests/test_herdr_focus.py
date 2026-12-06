@@ -170,8 +170,8 @@ class HerdrSessionsTest(unittest.TestCase):
         self.assertEqual(by["gamma"].working, 1)
         self.assertEqual(sessions["local:herdr-t4"]["herdr_terminal"], "t4")  # 누르면 Herdr 의 그 에이전트로
 
-    def test_hook_record_wins(self):
-        """훅 기록이 있는 세션은 한 번만: 터미널 주소가 같거나, 주소 없는 예전 기록이면 pid 가 같은 것."""
+    def test_hook_record_merges_with_authoritative_herdr_status(self):
+        """훅 기록은 한 번만 표시하고 turn 시작까지 아는 Herdr 상태를 사용한다."""
         hook = [
             {"id": "claude-code-a", "agent": "claude-code", "status": "done", "project": "alpha", "pid": 100,
              "herdr_terminal": "t2", "platform": "win32"},
@@ -182,7 +182,24 @@ class HerdrSessionsTest(unittest.TestCase):
         self.assertEqual(sorted(sessions), ["local:claude-code-a", "local:codex-b", "local:herdr-t5", "local:herdr-t6"])
         self.assertEqual(sessions["local:codex-b"]["herdr_terminal"], "t4")  # 주소를 채워서 누르면 Herdr 로
         by = {w.name: w for w in s.workspaces}
-        self.assertEqual((by["alpha"].done, by["alpha"].working), (1, 0))  # 상태는 훅 기록 것
+        self.assertEqual((by["alpha"].done, by["alpha"].working), (0, 1))
+        self.assertEqual(by["beta"].attention, 1)
+
+    def test_stale_shared_codex_terminal_id_is_rebound_by_project_context(self):
+        terms = [
+            {"address": "t11", "agent": "codex", "cwd": "C:\\work\\other",
+             "status": "idle", "where": "other / 1"},
+            {"address": "t18", "agent": "codex", "cwd": "C:\\work\\target",
+             "status": "working", "where": "target / 1"},
+        ]
+        hook = [{"id": "codex-main", "agent": "codex", "status": "done", "project": "target",
+                 "cwd": "C:\\work\\target", "pid": 999, "herdr_terminal": "t11",
+                 "platform": "win32", "top": True}]
+        with mock.patch.object(self, "TERMS", terms):
+            state, sessions, _ = self.run_state(hook)
+        self.assertEqual(sessions["local:codex-main"]["herdr_terminal"], "t18")
+        self.assertEqual(sessions["local:codex-main"]["status"], "working")
+        self.assertEqual(next(w for w in state.workspaces if w.name == "target").working, 1)
 
     def test_off_and_remote_only(self):
         _, sessions, ls = self.run_state([], enabled=False)

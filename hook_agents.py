@@ -121,31 +121,62 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     """Herdr 안에서 도는데 훅 기록이 없는 에이전트를 세션으로 만든다 (Windows · config "herdr_sessions": false 로 끔).
 
     훅을 달지 않은 에이전트나 훅을 설치하기 전에 켠 세션도 덱에 나오게 한다. 상태는 Herdr 가 아는 값을 쓴다.
-    훅 기록이 있는 세션은 그대로 둔다: 터미널 주소가 같거나, 주소를 못 적은 예전 기록이면 pid 가 같은 것
-    (이때는 그 기록에 주소를 채워서 누르면 Herdr 로 가게 한다).
+    훅 기록이 있는 세션은 터미널 주소, pid, 또는 유일한 프로젝트+에이전트 문맥으로 합친다. Codex 데스크톱은
+    여러 대화가 한 프로세스를 공유해서 오래된 HC_TERMINAL_ID 를 물려줄 수 있으므로, 다른 live 터미널이 훅의
+    프로젝트 문맥과 맞으면 그 주소로 교정한다. 작업 상태는 turn 시작도 아는 Herdr 값을 권위값으로 쓴다.
     """
     if not HERDR_SESSIONS:
         return []
     local = [d for d in items if d.get("_ssh") is None]
-    known = {d.get("herdr_terminal") for d in local if d.get("herdr_terminal")}
-    by_pid = {int(d.get("pid") or 0): d for d in local if not d.get("herdr_terminal")}
-    out, live = [], set()
-    for t in remote_herdr.local_terminals():
-        addr, agent = t["address"], t.get("agent")
-        if agent not in remote_herdr.AGENTS:
-            continue  # 셸만 떠 있는 터미널
-        live.add(addr)
-        if addr in known:
+    terminals = [t for t in remote_herdr.local_terminals() if t.get("agent") in remote_herdr.AGENTS]
+
+    def space_of(t: dict) -> str:
+        return (t.get("where") or "").split(" / ")[0].strip()
+
+    def same_context(d: dict, t: dict) -> bool:
+        space = space_of(t)
+        if space and d.get("project") == space:
+            return True
+        left, right = str(d.get("cwd") or ""), str(t.get("cwd") or "")
+        return bool(left and right and os.path.normcase(os.path.abspath(left)) ==
+                    os.path.normcase(os.path.abspath(right)))
+
+    # A shared Codex app process can preserve HC_TERMINAL_ID from another
+    # conversation.  Only discard it when a better live terminal exists.
+    terminal_by_addr = {t["address"]: t for t in terminals}
+    for d in local:
+        addr = d.get("herdr_terminal")
+        current = terminal_by_addr.get(addr)
+        if not current or (current.get("agent") == d.get("agent") and same_context(d, current)):
             continue
+        alternatives = [t for t in terminals if t["address"] != addr
+                        and t.get("agent") == d.get("agent") and same_context(d, t)]
+        if alternatives:
+            d["herdr_terminal"] = ""
+
+    matched: set[int] = set()
+    out, live = [], set()
+    for t in terminals:
+        addr, agent = t["address"], t.get("agent")
+        live.add(addr)
         pid = _herdr_pid(addr)
-        if pid and pid in by_pid:
-            by_pid[pid]["herdr_terminal"] = addr
+        exact = [d for d in local if id(d) not in matched and d.get("herdr_terminal") == addr]
+        by_pid = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
+                  and pid and int(d.get("pid") or 0) == pid]
+        contextual = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
+                      and bool(d.get("top", True)) and d.get("agent") == agent and same_context(d, t)]
+        candidates = exact or by_pid or (contextual if len(contextual) == 1 else [])
+        if candidates:
+            best = max(candidates, key=lambda d: (bool(d.get("top", True)), float(d.get("updated") or 0)))
+            best["herdr_terminal"] = addr
+            best["status"] = t.get("status") or best.get("status") or "idle"
+            matched.add(id(best))
             continue
         cwd = t.get("cwd") or ""
-        space = (t.get("where") or "").split(" / ")[0].strip()
+        space = space_of(t)
         out.append({
             "id": f"herdr-{addr}", "agent": agent, "session": addr, "status": t.get("status") or "idle",
-            "cwd": cwd, "project": _project_name(cwd, space or os.path.basename(cwd.rstrip("\\/")) or "?"),
+            "cwd": cwd, "project": space or _project_name(cwd, os.path.basename(cwd.rstrip("\\/")) or "?"),
             "host": LOCAL_HOST, "pid": pid, "platform": "win32", "app": "herdr", "app_pid": 0,
             "herdr_terminal": addr, "top": not t.get("name") and not t.get("parent"),
             "started": 0, "_ssh": None, "_herdr_only": True,
