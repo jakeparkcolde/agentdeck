@@ -484,8 +484,9 @@ class _ForegroundTab:
 
         def reader() -> None:
             try:
-                for line in proc.stdout:
-                    q.put(line.rstrip("\r\n"))
+                with proc.stdout as stdout:
+                    for line in stdout:
+                        q.put(line.rstrip("\r\n"))
             except (OSError, ValueError):
                 pass
             finally:
@@ -550,13 +551,15 @@ class _ForegroundTab:
             try:
                 proc.kill()
                 proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             finally:
-                for pipe in (proc.stdin, proc.stdout):
-                    if pipe is not None:
-                        try:
-                            pipe.close()
-                        except OSError:
-                            pass
+                # The reader owns stdout and closes it on EOF, even if the process exits late.
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
 
 
 _fg_tab: _ForegroundTab | None = None

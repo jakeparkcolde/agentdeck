@@ -42,6 +42,8 @@ class TabStateRegressionTests(unittest.TestCase):
             helper._idle_timer = old_timer
             helper.close()
             old_timer.cancel.assert_called_once()
+            self.assertEqual(previous.get(timeout=2), "ok")
+            self.assertIsNone(previous.get(timeout=2))
             self.assertTrue(procs[0].stdin.closed and procs[0].stdout.closed)
             helper._start()
             try:
@@ -50,6 +52,19 @@ class TabStateRegressionTests(unittest.TestCase):
                 self.assertEqual(helper._q.get(timeout=2), "ok")
             finally:
                 helper.close()
+
+    def test_query_timeout_survives_process_cleanup_timeout(self):
+        import queue
+
+        helper = pc._ForegroundTab()
+        proc = helper._proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("powershell", 5)
+        helper._q = queue.Queue()
+        self.assertIsNone(helper.query(timeout=0))
+        self.assertIsNone(helper._proc)
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_not_called()
 
     def test_delayed_seen_does_not_ack_replacement_alert(self):
         import threading
