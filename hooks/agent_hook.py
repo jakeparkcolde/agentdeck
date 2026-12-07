@@ -51,7 +51,8 @@ _WIN_PASS = {"bash.exe", "sh.exe", "dash.exe", "env.exe", "cmd.exe", "powershell
              # Codex 앱은 업데이트 때 notify 맨 앞에 Computer Use 를 넣고 우리 훅을 그 자식(--previous-notify)으로 돌린다.
              # 이건 곧 끝나는 중계라서 에이전트로 적으면 대시보드가 끝난 세션으로 보고 지운다 → 건너뛰고 codex.exe 를 적는다
              "codex-computer-use.exe"}
-_WIN_APPS = {"windowsterminal.exe": "terminal", "code.exe": "code", "code - insiders.exe": "code",
+_WIN_APPS = {"herdr-core.exe": "herdr", "herdr-app.exe": "herdr",
+             "windowsterminal.exe": "terminal", "code.exe": "code", "code - insiders.exe": "code",
              "cursor.exe": "cursor", "windsurf.exe": "windsurf", "wezterm-gui.exe": "wezterm",
              "alacritty.exe": "alacritty", "idea64.exe": "idea", "pycharm64.exe": "pycharm"}
 # 목록에 없는 앱은 '보이는 창을 가진 첫 조상' 으로 찾는다. 이 시스템 프로세스에 닿으면 멈춘다
@@ -243,7 +244,9 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
     if not app and os.environ.get("TERM_PROGRAM") == "vscode":  # VS Code 계열 내장 터미널
         app = "cursor" if "cursor" in os.environ.get("VSCODE_GIT_ASKPASS_NODE", "").lower() else "code"
     herdr_terminal = os.environ.get("HC_TERMINAL_ID", "")
-    if herdr_terminal:
+    if app and app != "herdr":
+        herdr_terminal = ""
+    elif herdr_terminal:
         app = "herdr"  # GUI 는 별도 프로세스. 터미널 주소로 정확한 에이전트를 찾는다
     return {
         "id": f"{agent}-{session}",

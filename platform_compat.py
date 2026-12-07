@@ -261,10 +261,21 @@ def find_app_window(exe: str) -> int:
     return found[0] if found else 0
 
 
+def _herdr_executable(folder: str, exe: str) -> str:
+    local = os.environ.get("LOCALAPPDATA", "")
+    directories = [os.path.join(local, "Programs", folder)] if os.path.isabs(local) else []
+    directories.extend(p for p in os.get_exec_path() if os.path.isabs(p))
+    for directory in directories:
+        path = os.path.join(directory, exe)
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
 def herdr_app() -> str:
     """Herdr 데스크톱 앱/CLI. macOS와 Windows 기본 설치 위치를 우선한다."""
     if IS_WINDOWS:
-        path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-app", "herdr-app.exe")
+        return _herdr_executable("herdr-app", "herdr-app.exe")
     else:
         path = os.path.expanduser("~/.local/bin/herdr-app")
     return path if os.path.exists(path) else (shutil.which("herdr-app") or path)
@@ -273,7 +284,7 @@ def herdr_app() -> str:
 def herdr_core() -> str:
     """herdr-core CLI(hc). macOS와 Windows 기본 설치 위치를 우선한다."""
     if IS_WINDOWS:
-        path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "herdr-core", "hc.exe")
+        return _herdr_executable("herdr-core", "hc.exe")
     else:
         path = os.path.expanduser("~/.local/bin/hc")
     return path if os.path.exists(path) else (shutil.which("hc") or path)
@@ -286,10 +297,10 @@ def raise_herdr() -> bool:
         if hwnd:
             activate_hwnd(hwnd)
             return True
-        return open_target(herdr_app())
+        path = herdr_app()
+        return bool(path) and open_target(path)
     try:
-        subprocess.run(["open", "-a", "Herdr"], timeout=10)
-        return True
+        return subprocess.run(["open", "-a", "Herdr"], capture_output=True, timeout=10).returncode == 0
     except Exception:
         return False
 

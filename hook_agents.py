@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 
 import platform_compat
 import remote_herdr
@@ -112,6 +113,17 @@ def _project_name(cwd: str, fallback: str) -> str:
     return _projects[cwd]
 
 
+def _other_app(d: dict) -> bool:
+    app = (d.get("app") or "").lower()
+    bundle = (d.get("bundle") or "").lower()
+    program = (d.get("term_program") or "").lower()
+    if app:
+        return app not in ("herdr", "herdr-app")
+    if bundle:
+        return "herdr" not in bundle.split(".") and not bundle.endswith(".herdr-app")
+    return program in ("vscode", "apple_terminal", "iterm.app", "ghostty", "wezterm")
+
+
 def _herdr_sessions(items: list[dict]) -> list[dict]:
     """살아 있는 Herdr 세션을 훅 기록과 합치고, Herdr 상태와 주소를 권위값으로 쓴다.
 
@@ -121,7 +133,7 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     """
     if not HERDR_SESSIONS:
         return []
-    local = [d for d in items if d.get("_ssh") is None]
+    local = [d for d in items if d.get("_ssh") is None and not _other_app(d)]
     herdr_hook_ids = {id(d) for d in local if d.get("herdr_terminal") or d.get("app") == "herdr"}
     terminals = [t for t in remote_herdr.local_terminals() if t.get("agent") in remote_herdr.AGENTS]
 
@@ -139,6 +151,8 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     terminal_by_addr = {t["address"]: t for t in terminals}
     for d in local:
         addr = d.get("herdr_terminal")
+        if not addr:
+            continue
         current = terminal_by_addr.get(addr)
         if current and current.get("agent") == d.get("agent") and same_context(d, current):
             continue
@@ -152,22 +166,30 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
     for t in terminals:
         addr, agent = t["address"], t.get("agent")
         live.add(addr)
-        pid = _herdr_pid(addr)
-        exact = [d for d in local if id(d) not in matched and d.get("herdr_terminal") == addr]
-        by_pid = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
-                  and pid and int(d.get("pid") or 0) == pid]
-        by_project = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
-                      and bool(d.get("top", True)) and d.get("agent") == agent
-                      and space_of(t) and d.get("project") == space_of(t)]
-        by_cwd = [d for d in local if id(d) not in matched and not d.get("herdr_terminal")
-                  and bool(d.get("top", True)) and d.get("agent") == agent and same_context(d, t)]
-        # Codex desktop conversations can share one process, so a unique space/cwd match is stronger than pid.
-        candidates = exact or (by_project if len(by_project) == 1 else []) \
-            or (by_cwd if not by_project and len(by_cwd) == 1 else []) \
-            or (by_pid if len(by_pid) == 1 else [])
+        available = [d for d in local if id(d) not in matched and d.get("agent") == agent]
+        candidates = [d for d in available if d.get("herdr_terminal") == addr]
+        pid = 0
+        if not candidates:
+            unbound = [d for d in available if not d.get("herdr_terminal")]
+            if any(d.get("pid") for d in unbound):
+                pid = _herdr_pid(addr)
+            by_pid = [d for d in unbound if pid and int(d.get("pid") or 0) == pid]
+            if len(by_pid) == 1:
+                candidates = by_pid
+            else:
+                # Context alone is evidence only for a hook already identified as Herdr.
+                context = [d for d in (by_pid or unbound) if (by_pid or id(d) in herdr_hook_ids)
+                           and (not pid or not d.get("pid") or int(d["pid"]) == pid)
+                           and same_context(d, t)]
+                by_space = [d for d in context if d.get("project") == space_of(t)]
+                unique = by_space or context
+                if len(unique) == 1:
+                    candidates = unique
         if candidates:
-            best = max(candidates, key=lambda d: (bool(d.get("top", True)), float(d.get("updated") or 0)))
+            best = max(candidates, key=lambda d: (d.get("project") == space_of(t), same_context(d, t),
+                                                  bool(d.get("top", True)), float(d.get("updated") or 0)))
             best["herdr_terminal"] = addr
+            best["top"] = bool(best.get("top", True)) and not (t.get("name") or t.get("parent"))
             best["status"] = t.get("status") or best.get("status") or "idle"
             matched.add(id(best))
             continue
@@ -176,7 +198,7 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
         out.append({
             "id": f"herdr-{addr}", "agent": agent, "session": addr, "status": t.get("status") or "idle",
             "cwd": cwd, "project": space or _project_name(cwd, os.path.basename(cwd.rstrip("\\/")) or "?"),
-            "host": LOCAL_HOST, "pid": pid, "platform": "win32", "app": "herdr", "app_pid": 0,
+            "host": LOCAL_HOST, "pid": pid, "platform": sys.platform, "app": "herdr", "app_pid": 0,
             "herdr_terminal": addr, "top": not t.get("name") and not t.get("parent"),
             "started": 0, "_ssh": None, "_herdr_only": True,
         })
@@ -222,8 +244,9 @@ def focus_session(term: str) -> bool:
         return False
     if d.get("_ssh") is not None:
         return False  # 다른 맥에서 도는 세션: 이 맥에서 창을 띄울 수 없음
-    if d.get("herdr_terminal"):
-        return remote_herdr.focus_terminal(d["herdr_terminal"])
+    addr = d.get("herdr_terminal") or ""
+    if addr and "/" not in addr and not _other_app(d):
+        return remote_herdr.focus_terminal(addr)
     if d.get("platform") == "win32":
         return _focus_windows(d)
     bundle, tty, cwd = d.get("bundle", ""), d.get("tty", ""), d.get("cwd", "")

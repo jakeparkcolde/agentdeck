@@ -28,10 +28,19 @@ def run_hook(home: Path, env_extra: dict, session: str) -> dict:
 
 class HookRecordTest(unittest.TestCase):
     def test_records_herdr_terminal(self):
-        rec = run_hook(Path(tempfile.mkdtemp()), {"HC_TERMINAL_ID": "t7"}, "h1")
+        from hooks import agent_hook
+        with mock.patch.object(agent_hook, "_win_lineage", return_value=(42, "codex", 0, "")), \
+                mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t7", "TERM_PROGRAM": ""}):
+            rec = agent_hook._base_windows("codex", "h1", str(ROOT))
         self.assertEqual(rec["herdr_terminal"], "t7")
-        if pc.IS_WINDOWS:
-            self.assertEqual(rec["app"], "herdr")
+        self.assertEqual(rec["app"], "herdr")
+
+    def test_editor_ancestry_overrides_inherited_pane(self):
+        from hooks import agent_hook
+        with mock.patch.object(agent_hook, "_win_lineage", return_value=(42, "codex", 73, "cursor")), \
+                mock.patch.dict(os.environ, {"HC_TERMINAL_ID": "t7"}):
+            rec = agent_hook._base_windows("codex", "h1", str(ROOT))
+        self.assertEqual((rec["app"], rec["herdr_terminal"]), ("cursor", ""))
 
     def test_records_empty_terminal_outside_herdr(self):
         rec = run_hook(Path(tempfile.mkdtemp()), {}, "h2")
@@ -81,6 +90,16 @@ class FocusTest(unittest.TestCase):
                 mock.patch.object(remote_herdr, "_do") as do:
             self.assertFalse(hook_agents.focus_session("studio:a"))
         do.assert_not_called()
+
+    def test_iterm_hook_focuses_its_tty_despite_inherited_address(self):
+        import hook_agents
+        record = {"bundle": "com.googlecode.iterm2", "tty": "ttys007", "herdr_terminal": "t7"}
+        with mock.patch.dict(hook_agents._sessions, {"local:b": record}, clear=True), \
+                mock.patch.object(hook_agents.remote_herdr, "focus_terminal") as focus, \
+                mock.patch.object(hook_agents, "_osa") as select:
+            self.assertTrue(hook_agents.focus_session("local:b"))
+        self.assertIn("/dev/ttys007", select.call_args.args[0])
+        focus.assert_not_called()
 
 
 class HerdrSessionsTest(unittest.TestCase):
@@ -177,6 +196,38 @@ class HerdrSessionsTest(unittest.TestCase):
             _, sessions, _ = self.run_state(hooks)
         self.assertIn("local:kept", sessions)
 
+    def test_matching_protects_other_apps_and_conflicting_pids(self):
+        hooks = [
+            {"id": "editor", "agent": "codex", "status": "done", "project": "beta",
+             "pid": 100, "app": "code", "herdr_terminal": "t4"},
+            {"id": "old", "agent": "codex", "status": "working", "project": "beta",
+             "pid": 101, "app": "herdr"},
+        ]
+        _, sessions, _ = self.run_state(hooks, pids={"t4": 100})
+        self.assertEqual(sessions["local:editor"]["status"], "done")
+        self.assertNotIn("herdr_terminal", sessions["local:old"])
+        self.assertIn("local:herdr-t4", sessions)
+
+    def test_exact_match_uses_context_and_preserves_live_child_status(self):
+        hooks = [
+            {"id": "wrong", "agent": "claude-code", "status": "done", "project": "elsewhere",
+             "herdr_terminal": "t6", "updated": 999},
+            {"id": "child", "agent": "claude-code", "status": "done", "project": "gamma",
+             "herdr_terminal": "t6"},
+        ]
+        _, sessions, _ = self.run_state(hooks)
+        self.assertFalse(sessions["local:child"]["top"])
+        self.assertEqual(sessions["local:child"]["status"], "working")
+        self.assertNotIn("local:wrong", sessions)
+
+    def test_exact_match_and_empty_hooks_skip_pid_probes(self):
+        import hook_agents
+        hook = {"id": "exact", "agent": "codex", "status": "idle", "project": "beta",
+                "herdr_terminal": "t4", "pid": 42}
+        with mock.patch.object(hook_agents, "_herdr_pid", side_effect=AssertionError):
+            self.run_state([hook])
+            self.run_state([])
+
     def test_disabled_and_remote_only_skip_local_herdr(self):
         _, sessions, listing = self.run_state([], enabled=False)
         self.assertEqual(sessions, {})
@@ -196,6 +247,7 @@ class HerdrSessionsTest(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp()) / "hc.exe"
         tmp.write_bytes(b"")
         response = {"terminals": [{"address": "t1", "state": "live"},
+                                  {"address": "macmini/t5", "state": "live"},
                                   {"address": "t2", "state": "finished"},
                                   {"state": "live"}]}
         with mock.patch.object(remote_herdr, "HC", str(tmp)), \
@@ -247,8 +299,11 @@ class HerdrAppTest(unittest.TestCase):
 
     def test_raise_herdr_macos_keeps_open_app_behavior(self):
         with mock.patch.object(pc, "IS_WINDOWS", False), mock.patch.object(pc.subprocess, "run") as run:
+            run.return_value.returncode = 0
             self.assertTrue(pc.raise_herdr())
-        run.assert_called_once_with(["open", "-a", "Herdr"], timeout=10)
+            run.return_value.returncode = 1
+            self.assertFalse(pc.raise_herdr())
+        run.assert_called_with(["open", "-a", "Herdr"], capture_output=True, timeout=10)
 
 
 if __name__ == "__main__":
