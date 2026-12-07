@@ -23,7 +23,7 @@ class RexScanTest(unittest.TestCase):
     def test_windows_scheduled_task_can_find_standard_install_without_path(self):
         with mock.patch.object(rex_agents.shutil, "which", return_value=None), \
                 mock.patch.object(rex_agents.sys, "platform", "win32"), \
-                mock.patch.dict(rex_agents.os.environ, {"LOCALAPPDATA": "C:\\Local"}), \
+                mock.patch.dict(rex_agents.os.environ, {"LOCALAPPDATA": "C:\\Local"}, clear=True), \
                 mock.patch.object(rex_agents.os.path, "isfile", side_effect=lambda p: p.endswith("rex.com")):
             self.assertEqual(rex_agents._rex_executable(), "C:\\Local\\Superlogical\\Rex\\rex.com")
 
@@ -96,7 +96,7 @@ class RexScanTest(unittest.TestCase):
                 return snap
             return None
 
-        with mock.patch.object(rex_agents, "_json", side_effect=result):
+        with mock.patch.object(rex_agents, "REX", "rex"), mock.patch.object(rex_agents, "_json", side_effect=result):
             got = rex_agents.scan()
         self.assertEqual(len(got), 1)
         self.assertEqual((got[0]["agent"], got[0]["status"], got[0]["pid"]),
@@ -157,6 +157,24 @@ class RexScanTest(unittest.TestCase):
                 mock.patch.object(rex_agents, "_scan_now", return_value=(False, [])), \
                 mock.patch.object(rex_agents.time, "monotonic", return_value=116.0):
             self.assertEqual(rex_agents.scan(), [])
+
+    def test_empty_session_list_skips_client_lookup(self):
+        with mock.patch.object(rex_agents, "_json", return_value={"sessions": []}) as query:
+            self.assertEqual(rex_agents._scan_now(), (True, []))
+        query.assert_called_once_with(["ls", "--json"])
+
+    def test_missing_blocks_is_incomplete_but_empty_lua_table_is_valid(self):
+        for snap, complete in (({}, False), ({"blocks": None}, False), ({"blocks": {}}, True)):
+            replies = [{"sessions": [{"session_id": "s1"}]}, {"clients": []}, snap]
+            with self.subTest(snap=snap), mock.patch.object(rex_agents, "_json", side_effect=replies):
+                self.assertEqual(rex_agents._scan_now(), (complete, []))
+
+    def test_malformed_reply_uses_recent_cache(self):
+        rex_agents._cache_at, rex_agents._cache = 100, [{"id": "good"}]
+        with mock.patch.object(rex_agents, "REX", "rex"), \
+                mock.patch.object(rex_agents, "_scan_now", side_effect=ValueError("invalid reply")), \
+                mock.patch.object(rex_agents.time, "monotonic", return_value=103):
+            self.assertEqual(rex_agents.scan(), [{"id": "good"}])
 
     def test_scan_rediscovers_rex_installed_after_import(self):
         with mock.patch.object(rex_agents, "REX", ""), \
@@ -285,6 +303,20 @@ class RexFocusTest(unittest.TestCase):
             self.assertTrue(rex_agents.seen(record))
             self.assertFalse(rex_agents.seen({**record, "rex_client_sessions": 2}))
 
+    def test_failed_selection_does_not_raise_mac_app(self):
+        with mock.patch.object(rex_agents, "_run", return_value=None), \
+                mock.patch.object(rex_agents.platform_compat, "IS_WINDOWS", False), \
+                mock.patch.object(rex_agents.platform_compat, "IS_MAC", True), \
+                mock.patch.object(rex_agents.subprocess, "run") as open_app:
+            self.assertFalse(rex_agents.focus(self.RECORD))
+        open_app.assert_not_called()
+
+    def test_option_like_ids_rejected_before_cli(self):
+        for key in ("rex_session", "rex_block", "rex_client", "rex_window"):
+            with self.subTest(key=key), mock.patch.object(rex_agents, "_run") as run:
+                self.assertFalse(rex_agents.focus({**self.RECORD, key: "--help"}))
+                run.assert_not_called()
+
     def test_macos_foreground_bundle_uses_launchservices_without_apple_events(self):
         front = subprocess.CompletedProcess([], 0, 'ASN:0x0-0x123:', "")
         info = subprocess.CompletedProcess([], 0, '"bundleID"="com.superlogical.rex"\n', "")
@@ -293,9 +325,41 @@ class RexFocusTest(unittest.TestCase):
                                   side_effect=[front, info]) as run:
             self.assertEqual(rex_agents.platform_compat.foreground_bundle(), "com.superlogical.rex")
         self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0], ["/usr/bin/lsappinfo", "front"])
 
 
 class HookMergeTest(unittest.TestCase):
+    def test_rex_location_wins_over_inherited_herdr_address(self):
+        import hook_agents
+
+        provided = {"agent": "codex", "app": "rex", "provider_location": "rex:b1", "pid": 11, "id": "rex"}
+        hook = {**provided, "id": "hook", "herdr_terminal": "t1", "title": "Rex session"}
+        editor = {"id": "editor", "agent": "codex", "app": "cursor", "pid": 11}
+        with mock.patch.object(hook_agents, "OSC7501_ENABLED", True), \
+                mock.patch.object(osc_providers, "scan", return_value=[provided]):
+            self.assertEqual(hook_agents._merge_osc([hook, editor]), [editor, provided])
+            self.assertEqual(provided["title"], "Rex session")
+            self.assertEqual(hook_agents._merge_osc([editor]), [editor, provided])
+
+    def test_shared_pid_alone_cannot_identify_a_rex_session(self):
+        import hook_agents
+
+        hook = {"agent": "codex", "pid": 11, "id": "one"}
+        other = {**hook, "id": "two"}
+        supplied = {**hook, "id": "rex", "app": "rex"}
+        with mock.patch.object(hook_agents, "OSC7501_ENABLED", True), \
+                mock.patch.object(osc_providers, "scan", return_value=[supplied]):
+            self.assertEqual(hook_agents._merge_osc([hook, other]), [hook, other, supplied])
+
+    def test_macos_seen_terms_includes_safe_provider_result(self):
+        import hook_agents
+
+        record = {"_ssh": None, "status_provider": "rex"}
+        with mock.patch.dict(hook_agents._sessions, {"local:rex-b1": record}, clear=True), \
+                mock.patch.object(hook_agents.platform_compat, "IS_WINDOWS", False), \
+                mock.patch.object(hook_agents.osc_providers, "seen", return_value=True):
+            self.assertEqual(hook_agents.seen_terms(), ["local:rex-b1"])
+
     def test_newest_completed_agent_is_focused_before_working_agent(self):
         import hook_agents
         from remote_herdr import Workspace
@@ -334,6 +398,25 @@ class HookMergeTest(unittest.TestCase):
                 mock.patch.object(hook_agents.osc_providers, "scan") as scan:
             self.assertEqual(hook_agents._merge_osc([hook]), [hook])
         scan.assert_not_called()
+
+    def test_child_hook_at_same_location_survives_merge(self):
+        import hook_agents
+
+        parent = {"agent": "codex", "provider_location": "rex:b1", "id": "parent"}
+        child = {**parent, "top": False, "id": "child"}
+        provided = {**parent, "id": "rex"}
+        with mock.patch.object(hook_agents, "OSC7501_ENABLED", True), \
+                mock.patch.object(osc_providers, "scan", return_value=[provided]):
+            self.assertEqual(hook_agents._merge_osc([parent, child]), [child, provided])
+
+    def test_disabled_provider_skips_focus(self):
+        import hook_agents
+
+        with mock.patch.object(hook_agents, "OSC7501_ENABLED", False), \
+                mock.patch.dict(hook_agents._sessions, {"test": {"status_provider": "rex"}}), \
+                mock.patch.object(osc_providers, "focus") as focus:
+            self.assertFalse(hook_agents.focus_session("test"))
+        focus.assert_not_called()
 
     def test_focus_session_routes_rex_before_terminal_logic(self):
         import hook_agents

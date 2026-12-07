@@ -335,8 +335,7 @@ def foreground_bundle() -> str:
     """
     if not IS_MAC:
         return ""
-    tool = ("/System/Library/Frameworks/CoreServices.framework/Frameworks/"
-            "LaunchServices.framework/Support/lsappinfo")
+    tool = "/usr/bin/lsappinfo"
     try:
         front = subprocess.run([tool, "front"], capture_output=True, text=True,
                                timeout=2).stdout.strip()

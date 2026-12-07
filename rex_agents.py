@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import ntpath
 import os
 import posixpath
 import shutil
@@ -31,7 +32,7 @@ def _rex_executable() -> str:
     # must win over PATH, which can contain a different Rex release.
     bin_dir = os.environ.get("REX_BIN_DIR", "")
     if bin_dir:
-        join = os.path.join if sys.platform == "win32" else posixpath.join
+        join = ntpath.join if sys.platform == "win32" else posixpath.join
         for name in (("rex.com", "rex.exe") if sys.platform == "win32" else ("rex",)):
             candidate = join(bin_dir, name)
             if usable(candidate):
@@ -41,9 +42,12 @@ def _rex_executable() -> str:
         return found
     # Scheduled tasks can inherit an older PATH than the interactive shell.
     if sys.platform == "win32":
-        root = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Superlogical", "Rex")
+        local = os.environ.get("LOCALAPPDATA")
+        if not local or not ntpath.isabs(local):
+            return ""
+        root = ntpath.join(local, "Superlogical", "Rex")
         for name in ("rex.com", "rex.exe"):
-            candidate = os.path.join(root, name)
+            candidate = ntpath.join(root, name)
             if usable(candidate):
                 return candidate
     elif sys.platform == "darwin":
@@ -115,7 +119,7 @@ def _run(args: list[str], input_text: str | None = None, timeout: float = 8) -> 
     try:
         env = {**os.environ, "REX_AUTOSTART": "0"}  # polling must not start a stopped Rex server
         return subprocess.run([REX, "--autostart=false", *args], input=input_text, capture_output=True,
-                              text=True, encoding="utf-8", timeout=timeout, env=env,
+                              text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
                               creationflags=_creationflags())
     except (OSError, subprocess.SubprocessError):
         return None
@@ -132,6 +136,21 @@ def _json(args: list[str], input_text: str | None = None, timeout: float = 8) ->
         return None
 
 
+def _valid_id(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and not value.startswith("-") and "\x00" not in value
+
+
+def _mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _pid(value: object) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _app_clients() -> list[dict] | None:
     data = _json(["client", "ls", "--json"])
     if data is None:
@@ -140,15 +159,14 @@ def _app_clients() -> list[dict] | None:
     # local OS peer has a server-observed process id that AgentDeck can raise;
     # never send navigation/ack decisions to a remote app client by accident.
     def local_app(c: object) -> bool:
-        if not isinstance(c, dict) or (c.get("info") or {}).get("kind") != "app" \
+        if not isinstance(c, dict) or _mapping(c.get("info")).get("kind") != "app" \
                 or c.get("connection_state") != "connected":
             return False
-        try:
-            return int((c.get("principal") or {}).get("pid") or 0) > 0
-        except (TypeError, ValueError):
-            return False
+        return (_valid_id(c.get("client_id")) and isinstance(c.get("session_ids", []), list)
+                and _pid(_mapping(c.get("principal")).get("pid")) > 0)
 
-    return [c for c in data.get("clients") or [] if local_app(c)]
+    clients = data.get("clients")
+    return [c for c in clients if local_app(c)] if isinstance(clients, list) else None
 
 
 def _client_for(session_id: str, owner: str, clients: list[dict]) -> dict:
@@ -163,38 +181,48 @@ def _scan_now() -> tuple[bool, list[dict]]:
     data = _json(["ls", "--json"])
     if data is None:
         return False, []
+    sessions = data.get("sessions")
+    if not isinstance(sessions, list):
+        return False, []
+    if not sessions:
+        return True, []
     clients = _app_clients()
     if clients is None:
         return False, []
     out: list[dict] = []
-    for session in data.get("sessions") or []:
+    for session in sessions:
         if not isinstance(session, dict):
             continue
-        session_id = str(session.get("session_id") or "")
-        if not session_id:
+        session_id = session.get("session_id")
+        if not _valid_id(session_id):
             continue
         snap = _json(["do", "-", "-s", session_id, "--json"], SCAN_LUA, timeout=8)
         if snap is None:
             return False, []  # a partial snapshot would flicker and break acknowledgement state
         session_label = str(snap.get("session_label") or session.get("label") or "Rex")
-        for block in snap.get("blocks") or []:
+        blocks = snap.get("blocks")
+        # Empty Lua arrays can also be encoded as an empty object.
+        if not isinstance(blocks, list) and blocks != {}:
+            return False, []
+        for block in blocks or []:
             if not isinstance(block, dict):
                 continue
-            process = block.get("process") or {}
-            foreground = process.get("foreground") or {}
-            child = process.get("child") or {}
+            process = _mapping(block.get("process"))
+            foreground = _mapping(process.get("foreground"))
+            child = _mapping(process.get("child"))
             cwd = str(foreground.get("cwd") or child.get("cwd") or "")
             client = _client_for(session_id, str(block.get("owner") or ""), clients)
             principal = client.get("principal") or {}
-            block_id = str(block.get("block_id") or "")
-            if not block_id:
+            block_id = block.get("block_id")
+            if not _valid_id(block_id):
                 continue
-            programs = osc7501.aggregate((block.get("status") or {}).get("records") or [])
+            records = _mapping(block.get("status")).get("records")
+            programs = osc7501.aggregate(records) if isinstance(records, list) else []
             for program in programs:
                 agent = canonical_agent(program.app)
                 if not agent:
                     continue  # AgentDeck is an agent view, not a generic build/process monitor
-                pid = program.owner_pid or int(foreground.get("pid") or 0)
+                pid = program.owner_pid or _pid(foreground.get("pid"))
                 out.append({
                     "id": f"rex-{block_id.split(':', 1)[-1]}-{agent}",
                     "agent": agent,
@@ -212,7 +240,7 @@ def _scan_now() -> tuple[bool, list[dict]]:
                     "term_program": "rex",
                     "app": "rex",
                     "bundle": "com.superlogical.rex" if sys.platform == "darwin" else "",
-                    "app_pid": int(principal.get("pid") or 0),
+                    "app_pid": _pid(principal.get("pid")),
                     "rex_session": session_id,
                     "rex_window": str(block.get("window_id") or ""),
                     "rex_block": block_id,
@@ -240,7 +268,11 @@ def scan() -> list[dict]:
     if not _scan_lock.acquire(blocking=False):
         return copy.deepcopy(_cache) if time.monotonic() - _cache_at <= CACHE_TTL else []
     try:
-        complete, items = _scan_now()
+        try:
+            complete, items = _scan_now()
+        except (ValueError, TypeError, OverflowError, OSError, RecursionError):
+            # A malformed reply is an incomplete poll, just like a CLI timeout.
+            complete, items = False, []
         now = time.monotonic()
         if complete:
             _cache_at, _cache = now, copy.deepcopy(items)
@@ -256,24 +288,25 @@ def focus(record: dict) -> bool:
     window = str(record.get("rex_window") or "")
     block = str(record.get("rex_block") or "")
     client = str(record.get("rex_client") or "")
-    if not block:
+    if not _valid_id(block) or any(v and not _valid_id(v) for v in (client, session, window)):
         return False
 
     prefix = ["-C", client] if client else []
     focus_args = [*prefix, "focus", block]
     if session:
         focus_args += ["-s", session]
-    focused = bool((r := _run(focus_args)) and r.returncode == 0)
-
-    selected = False
+    r = _run(focus_args)
+    if not r or r.returncode:
+        return False
     if client and session:
         args = {"session_id": session}
         if window:
             args["window_id"] = window
         r = _run(["-C", client, "do", "session.select", "--args", json.dumps(args, separators=(",", ":"))])
-        selected = bool(r and r.returncode == 0)
+        if not r or r.returncode:
+            return False
 
-    pid = int(record.get("app_pid") or 0)
+    pid = _pid(record.get("app_pid"))
     if platform_compat.IS_WINDOWS and pid:
         platform_compat.activate_pid(pid)
     elif platform_compat.IS_MAC:
@@ -283,7 +316,7 @@ def focus(record: dict) -> bool:
         except (OSError, subprocess.SubprocessError):
             pass
     # Raising a window alone is not a successful exact navigation.
-    return focused or selected
+    return True
 
 
 def seen(record: dict) -> bool:
