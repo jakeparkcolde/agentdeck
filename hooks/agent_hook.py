@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""에이전트 상태 훅: Claude Code·Codex 가 어디서 돌든(VS Code, Cursor, iTerm, Ghostty, 터미널, Herdr…)
+"""에이전트 상태 훅: Claude Code·Codex·Gemini CLI·Antigravity 가 어디서 돌든(VS Code, Cursor, iTerm, Ghostty, 터미널, Herdr…)
 세션 상태를 ~/.cache/d200/agents/<id>.json 으로 남긴다. 대시보드가 이 파일들을 읽는다.
 
 표준 라이브러리만 쓴다 (시스템 python3 로 실행).
@@ -14,7 +14,11 @@ Claude Code (~/.claude/settings.json 의 hooks, stdin 으로 JSON 이 들어온�
     StopFailure                  → error
     SessionEnd                   → 파일 삭제
 
-Codex (~/.codex/config.toml 의 notify, 마지막 인자로 JSON 이 들어온다)
+Codex 라이프사이클 (~/.codex/hooks.json, stdin JSON): python3 agent_hook.py codex-hook  (이벤트는 Claude Code 와 같음)
+Gemini CLI (~/.gemini/settings.json, stdin JSON): python3 agent_hook.py gemini
+Antigravity (~/.gemini/config/hooks.json, stdin JSON): python3 agent_hook.py antigravity
+
+Codex notify (~/.codex/config.toml 의 notify, 마지막 인자로 JSON 이 들어온다)
   notify = ["python3", "/path/agent_hook.py", "codex", "--", <기존 notify 명령...>]
     agent-turn-complete          → done
   `--` 뒤에 기존 notify 명령이 있으면 같은 인자로 이어서 실행한다 (기존 연동 유지).
@@ -40,6 +44,12 @@ CLAUDE_STATUS = {
     "PermissionRequest": "blocked",
     "Stop": "done",
     "StopFailure": "error",
+    "Interrupt": "idle",  # Codex: 사용자가 작업을 멈춤
+}
+
+GEMINI_STATUS = {
+    "SessionStart": "idle", "BeforeAgent": "working", "BeforeModel": "working",
+    "BeforeTool": "working", "AfterTool": "working", "AfterAgent": "done",
 }
 
 
@@ -183,6 +193,11 @@ def _write(rec: dict) -> None:
             old = json.load(fp)
     except Exception:
         pass
+    # notify 는 잠깐 뜨는 알림 도우미가 실행할 수 있다: 라이프사이클 훅이 이미 기록한 세션 주인을 덮어쓰지 않는다
+    if rec.get("event") == "agent-turn-complete" and old.get("pid") and old.get("lifecycle"):
+        for key in ("pid", "tty", "bundle", "term_program", "top", "app", "app_pid", "agent_exe"):
+            if key in old:
+                rec[key] = old[key]
     rec = {**old, **rec, "started": old.get("started", rec["updated"])}
     tmp = path + f".{os.getpid()}"
     with open(tmp, "w") as fp:
@@ -217,6 +232,14 @@ def _base(agent: str, session: str, cwd: str) -> dict:
     if IS_WINDOWS:
         return _base_windows(agent, session, cwd)
     ppid = os.getppid()  # 훅을 띄운 에이전트 프로세스
+    # 훅이 sh -c 로 실행되면 부모는 곧 사라지는 셸이다: 셸을 건너뛰어 진짜 에이전트를 세션 주인으로
+    for _ in range(8):
+        if os.path.basename(_ps(ppid, "comm")) not in {"sh", "bash", "zsh", "dash", "env"}:
+            break
+        parent = _ps(ppid, "ppid")
+        if not parent.isdigit() or int(parent) <= 1:
+            break
+        ppid = int(parent)
     args = _ps(ppid, "args")
     return {
         "id": f"{agent}-{session}",
@@ -277,27 +300,36 @@ def _codex_has_rollout(thread_id: str) -> bool:
     return bool(glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{thread_id}.jsonl")))
 
 
-def claude() -> None:
+def lifecycle(agent: str, statuses: dict) -> None:
+    """stdin JSON 으로 이벤트를 받는 훅 (Claude Code · Codex hooks.json · Gemini CLI · Antigravity)."""
     try:
         d = json.load(sys.stdin)
     except Exception:
         return
-    ev = d.get("hook_event_name", "")
-    session = d.get("session_id") or "unknown"
+    ev = d.get("hook_event_name") or d.get("hookEventName", "")
+    session = d.get("session_id") or d.get("thread_id") or d.get("conversationId")
+    if not isinstance(session, str) or not session:
+        return
     if ev == "SessionEnd":
         try:
-            os.remove(os.path.join(DIR, f"claude-code-{session}.json"))
+            os.remove(os.path.join(DIR, f"{agent}-{session}".replace("/", "_") + ".json"))
         except FileNotFoundError:
             pass
         return
-    status = CLAUDE_STATUS.get(ev)
+    status = statuses.get(ev)
     if ev == "Notification" and "permission" in (d.get("message") or "").lower():
+        status = "blocked"
+    if ev == "Notification" and d.get("notification_type") == "ToolPermission":  # Gemini CLI
         status = "blocked"
     if not status:
         return
-    rec = _base("claude-code", session, d.get("cwd") or os.getcwd())
-    rec.update(status=status, event=ev)
+    rec = _base(agent, session, d.get("cwd") or os.getcwd())
+    rec.update(status=status, event=ev, lifecycle=True)
     _write(rec)
+
+
+def claude() -> None:
+    lifecycle("claude-code", CLAUDE_STATUS)
 
 
 def codex(argv: list[str]) -> None:
@@ -329,6 +361,14 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "claude":
             claude()
+        elif len(sys.argv) > 1 and sys.argv[1] == "codex-hook":
+            lifecycle("codex", CLAUDE_STATUS)
+        elif len(sys.argv) > 1 and sys.argv[1] == "gemini":
+            lifecycle("gemini", GEMINI_STATUS)
+            print("{}")  # Gemini CLI · Antigravity 는 훅 출력으로 JSON 을 기대한다
+        elif len(sys.argv) > 1 and sys.argv[1] == "antigravity":
+            lifecycle("antigravity", {**CLAUDE_STATUS, "PreInvocation": "working"})
+            print("{}")
         elif len(sys.argv) > 1 and sys.argv[1] == "codex":
             codex(sys.argv[2:])
     except Exception:

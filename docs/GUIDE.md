@@ -199,7 +199,7 @@ agy는 SSH로 공식 CLI의 읽기 전용 명령을 실행해요. 원격 컴퓨�
 
 <img src="images/page3-studio.gif" width="560">
 
-**무엇을 보여주나요?** 지금 돌고 있는 Claude Code · Codex 에이전트를 **프로젝트별**로 묶어서 보여줘요.
+**무엇을 보여주나요?** 훅으로 연결된 Claude Code · Codex · Gemini CLI · AGY를 **세션마다 버튼 하나씩** 보여줘요. 같은 프로젝트의 세션도 따로 표시하며, 위에는 프로젝트 이름, 아래에는 에이전트 종류와 짧은 세션 ID가 나와요. 한 화면에는 최대 10개 세션이 표시돼요.
 
 | 표시 | 뜻 |
 |---|---|
@@ -207,11 +207,12 @@ agy는 SSH로 공식 CLI의 읽기 전용 명령을 실행해요. 원격 컴퓨�
 | **완료 N** (초록 깜빡임) | 작업이 끝났는데 아직 확인하지 않았어요 |
 | **작업 N** (파란 테두리) | 실행 중이에요 |
 | **대기** | 다음 지시를 기다려요 |
-| `C2 X1 · 실행 1` | C는 Claude, X는 Codex, A는 agy 개수이고, 뒤의 숫자는 지금 실행 중인 수예요 |
+| `AGY · 4c6f09` | 훅 방식의 에이전트 종류와 짧은 세션 ID |
+| `C2 X1 · 실행 1` (Herdr) | C는 Claude, X는 Codex, A는 agy 개수이고, 뒤의 숫자는 지금 실행 중인 수예요 |
 
 **눌렀을 때**
 - 깜빡이는 칸을 누르면 **그 에이전트가 있는 창으로 이동**하고 깜빡임이 꺼져요.
-- 같은 칸을 다시 누르면 그 프로젝트의 다음 세션이나 탭으로 넘어가요.
+- 훅 방식에서는 각 버튼이 해당 세션으로 이동해요. Herdr 방식에서는 같은 칸을 다시 누르면 다음 세션이나 탭으로 넘어가요.
 
 **두 가지 방식 중 하나를 고르세요** (`config.json`의 `agent_source`)
 
@@ -221,7 +222,18 @@ VS Code, Cursor, iTerm, Ghostty, 기본 터미널 등 **어디서 돌든** 동�
 ```bash
 python3 scripts/install-hooks.py           # Claude Code
 python3 scripts/install-hooks.py --codex   # Codex도 함께 (기존 notify 설정은 유지)
+python3 scripts/install-hooks.py --codex-hooks  # Codex 작업 중·권한 요청까지 (~/.codex/hooks.json)
+python3 scripts/install-hooks.py --gemini       # Gemini CLI도 함께
+python3 scripts/install-hooks.py --antigravity  # agy / Antigravity도 함께
 ```
+
+`--codex`(notify)는 완료만 알려 주고, `--codex-hooks`는 Codex의 시작·작업·권한 요청·완료 이벤트를 받아요.
+`/hooks`에서 새 훅 승인을 요구하면 확인해 주세요. 다른 훅(Computer Use 알림, Orca 훅 등)은 그대로 둬요.
+Gemini CLI는 `G`, Antigravity는 `A`로 표시돼요. Gemini CLI의 이벤트는
+[공식 훅 명세](https://geminicli.com/docs/hooks/reference/)를 따라요.
+`--uninstall`은 위 파일들에서 이 설치 프로그램이 넣은 훅만 제거해요.
+이미 대시보드가 실행 중이었다면 코드 변경 후 다시 시작하세요:
+`launchctl kickstart -k gui/$(id -u)/com.agentdeck.dashboard`.
 
 설치한 뒤 **새로 시작한 세션부터** 화면에 나타나요. 누르면 이렇게 이동합니다.
 

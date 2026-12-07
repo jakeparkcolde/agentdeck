@@ -199,7 +199,7 @@ agy runs the official read-only CLI command over SSH. The remote computer needs 
 
 <img src="images/page3-studio.en.gif" width="560">
 
-**What it shows**: running Claude Code and Codex agents, **grouped by project**.
+**What it shows**: hook-connected Claude Code, Codex, Gemini CLI and AGY agents, **one tile per session**, up to ten on screen. Each tile shows the project name and the agent type with a short session ID.
 
 | Label | Meaning |
 |---|---|
@@ -207,11 +207,12 @@ agy runs the official read-only CLI command over SSH. The remote computer needs 
 | **Done N** (green blink) | Finished and you haven't looked yet |
 | **Working N** (blue border) | Running |
 | **Idle** | Waiting for your next instruction |
-| `C2 X1 · run 1` | Counts for C = Claude, X = Codex, A = agy, then how many are running now |
+| `AGY · 4c6f09` | Agent type and short session ID in hooks mode |
+| `C2 X1 · run 1` (Herdr) | Counts for C = Claude, X = Codex, A = agy, then how many are running now |
 
 **Pressing a tile**
 - A blinking tile takes you **to the window that agent lives in** and stops the blinking.
-- Press the same tile again to move to the next session or tab in that project.
+- In hooks mode, each tile targets its own session. In Herdr mode, pressing again cycles through sessions or tabs in the project.
 
 **Pick one of two modes** (`agent_source` in `config.json`)
 
@@ -221,7 +222,18 @@ Works **wherever the agent runs**: VS Code, Cursor, iTerm, Ghostty, Terminal…
 ```bash
 python3 scripts/install-hooks.py           # Claude Code
 python3 scripts/install-hooks.py --codex   # plus Codex (your existing notify is kept)
+python3 scripts/install-hooks.py --codex-hooks  # Codex working / permission states too (~/.codex/hooks.json)
+python3 scripts/install-hooks.py --gemini       # plus Gemini CLI
+python3 scripts/install-hooks.py --antigravity  # plus agy / Antigravity
 ```
+
+`--codex` (notify) only reports completion; `--codex-hooks` receives Codex's startup, work,
+permission-request and completion events. Approve the new hooks in `/hooks` if prompted.
+Other hooks (Computer Use notifications, Orca hooks…) are left alone. Gemini CLI appears as `G`;
+Antigravity as `A`. Gemini CLI events follow the [official hook reference](https://geminicli.com/docs/hooks/reference/).
+`--uninstall` removes only the hooks this installer added to those files.
+Restart an already running dashboard after updating the code:
+`launchctl kickstart -k gui/$(id -u)/com.agentdeck.dashboard`.
 
 Sessions **started after installing** show up. Pressing a tile does this:
 

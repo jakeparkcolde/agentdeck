@@ -1,4 +1,4 @@
-"""훅 방식 에이전트 현황: hooks/agent_hook.py 가 남긴 상태 파일을 모아 프로젝트별로 묶는다.
+"""훅 방식 에이전트 현황: hooks/agent_hook.py 가 남긴 상태 파일을 모아 세션별 버튼으로 표시한다.
 
 Herdr 없이도 VS Code·Cursor·iTerm·Ghostty·터미널 등 어디서 도는 Claude Code / Codex 세션을 볼 수 있다.
   - 이 맥: ~/.cache/d200/agents/*.json
@@ -32,9 +32,9 @@ STALE_SEC = 24 * 3600
 SCAN = r'''
 import glob, json, os, time
 def alive(pid):
+    if pid <= 1:
+        return False  # 기록에 세션 프로세스가 없음
     if os.name == "nt":
-        if pid <= 0:
-            return False
         import ctypes
         k = ctypes.windll.kernel32
         h = k.OpenProcess(0x1000, False, pid)
@@ -47,6 +47,8 @@ def alive(pid):
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True  # 권한이 없어 확인 못 함: 끝났다고 단정하지 않는다
     except Exception:
         return False
 out = []
@@ -229,11 +231,16 @@ def state(hosts: list[str | None]) -> StudioState:
         name = d.get("project") or "?"
         if not local:
             name = f"{name} · {d.get('host', d['_ssh'])}"
-        ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
+        label = {"claude-code": "Claude", "codex": "Codex", "gemini": "Gemini", "antigravity": "AGY"}.get(d.get("agent"))
+        if label is None:
+            continue
+        session = d.get("session") or d["id"]
+        ws = Workspace(term, display_name=name, session_label=f"{label} · {session[:6]}")
+        groups[term] = ws
         _sessions[term] = d
         ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
-    # 알림·작업 중인 프로젝트를 앞쪽에 (같은 상태면 이름순)
+    # 알림·작업 중인 세션을 앞쪽에 (같은 상태면 안정적인 세션 키 순)
     ordered = sorted(groups.values(), key=lambda w: (-w.attention, -w.done, -w.working, w.name))
     return StudioState(True, ordered, "hooks")
 

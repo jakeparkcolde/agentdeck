@@ -300,10 +300,12 @@ def _alert_tile(header: str, title: str, sub: str, color: str, blink_on: bool, t
 def studio_tile(w: Workspace, blink_on: bool, header: str | None = None, theme: dict = STUDIO_THEME) -> Button:
     """스튜디오 한 칸: 알림(결정/완료) 깜빡임 + 실행 중 에이전트 수."""
     raw = header is None  # 스튜디오 이름(사용자 데이터)은 번역하지 않음
-    header = header or w.name.replace(" · 스튜디오", "")
+    header = header or (w.display_name or w.name).replace(" · 스튜디오", "")
     # 아래 줄: 에이전트 종류별 개수(C=Claude, X=Codex, A=agy) + 지금 실행 중인 수
     mix = " ".join(f"{k}{v}" for k, v in sorted(w.agents.items()))
     running = f"{mix} · 실행 {w.working}" if mix else f"실행 {w.working}"
+    if w.session_label:
+        running = w.session_label
     if w.attention:
         return _alert_tile(header, f"결정 {w.attention}", running, YELLOW, blink_on, theme, raw)
     if w.done:
@@ -314,7 +316,7 @@ def studio_tile(w: Workspace, blink_on: bool, header: str | None = None, theme: 
     return Button(header=header, raw_header=raw, title="대기", sub=running, bg=theme["bg"], accent=theme["idle"])
 
 
-APP_LABEL = {"claude-code": "Claude", "codex": "Codex", "antigravity": "AGY"}
+APP_LABEL = {"claude-code": "Claude", "codex": "Codex", "gemini": "Gemini", "antigravity": "AGY"}
 
 
 def children_text(kinds: list[tuple[str, str | None]], app: str) -> str:
@@ -366,7 +368,7 @@ def page_studio(studio: StudioState, blink_on: bool, row: list[Workspace], meta:
     if tower:
         for i, w in enumerate(row[:5]):
             p[5 + i] = studio_tile(w, blink_on)
-    else:  # 리드 스페이스가 없으면(훅 방식 등) 10칸 모두 프로젝트
+    else:  # 리드 스페이스가 없으면(훅 방식 등) 10칸 모두 세션
         for i, w in enumerate(row[:10]):
             p[i] = studio_tile(w, blink_on)
     return p

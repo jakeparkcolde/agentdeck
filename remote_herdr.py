@@ -25,7 +25,7 @@ HOST = STUDIO_HOST  # Herdr 에이전트가 도는 컴퓨터 (config.json studio
 HERDR_APP = platform_compat.herdr_app()
 HC = platform_compat.herdr_core()
 REMOTE_CMD = "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; herdr-core ls --json"
-AGENTS = {"claude-code": "C", "codex": "X", "antigravity": "A"}
+AGENTS = {"claude-code": "C", "codex": "X", "gemini": "G", "antigravity": "A"}
 ATTENTION = {"blocked", "error"}
 TOWER_SPACE = _SPACE  # 총괄(리드) 에이전트들이 모인 스페이스 이름
 TOWER_MAIN_TAB = _TAB  # 그 스페이스에서 리드 pane 들이 있는 탭 이름
@@ -60,6 +60,9 @@ class Workspace:
     term_tab: dict[str, str] = field(default_factory=dict)  # 터미널 -> 탭 id
     tab_names: dict[str, str] = field(default_factory=dict)  # 탭 id -> 이름
     members: list[Member] = field(default_factory=list)
+
+    display_name: str | None = None  # 세션 타일의 프로젝트 이름
+    session_label: str | None = None  # 에이전트 종류와 짧은 세션 ID
 
     def state_of(self, term: str) -> str:
         """확인(ack) 반영된 표시 상태: attention / done / working / idle."""
