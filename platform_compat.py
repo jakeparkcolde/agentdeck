@@ -18,12 +18,15 @@ macOS 에서는 원래 코드와 똑같이 동작하고, Windows · Linux 에서
 
 from __future__ import annotations
 
+import atexit
 import json
+import queue
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 IS_MAC = sys.platform == "darwin"
@@ -375,15 +378,12 @@ def select_terminal_tab(app_pid: int, title: str | list[str], tab_id: str = "",
     돌려줌: (창 핸들, 고른 탭의 탭번호). 못 찾으면 (0, "").
     dry_run: 찾기만 하고 탭은 바꾸지 않는다 (시험용).
     """
-    global _fg_tab
     titles = [title] if isinstance(title, str) else list(title)
     titles = [t.replace("\n", " ").strip() for t in titles if t and t.strip()]
     if not IS_WINDOWS or not (titles or tab_id):
         return 0, ""
     # 떠 있는 도우미에 묻는다 (수십 ms). 매번 PowerShell 을 새로 띄우면 누를 때마다 1초쯤, 처음엔 10초 넘게 걸렸다
-    if _fg_tab is None:
-        _fg_tab = _ForegroundTab()
-    got = _fg_tab.select(titles, tab_id, int(app_pid or 0), dry_run)
+    got = _tab_helper().select(titles, tab_id, int(app_pid or 0), dry_run)
     if got is not None:
         return got
     title = "\n".join(titles)  # 도우미가 답하지 못함: 예전처럼 한 번 띄워서
@@ -453,13 +453,9 @@ class _ForegroundTab:
     """
 
     def __init__(self, idle_sec: float = 600) -> None:
-        import queue
-        import threading
-
-        self._q: queue.Queue[str] = queue.Queue()
+        self._q: queue.Queue[str | None]
         self._proc: subprocess.Popen | None = None
-        self._lock = threading.Lock()
-        self._threading = threading
+        self._lock = threading.RLock()
         self.idle_sec = idle_sec
         self._last = 0.0
         self._idle_timer: threading.Timer | None = None
@@ -468,7 +464,7 @@ class _ForegroundTab:
         """마지막으로 물은 뒤 idle_sec 가 지나면 끄도록 타이머를 다시 건다."""
         if self._idle_timer:
             self._idle_timer.cancel()
-        self._idle_timer = self._threading.Timer(self.idle_sec + 1, self._close_if_idle)
+        self._idle_timer = threading.Timer(self.idle_sec + 1, self._close_if_idle)
         self._idle_timer.daemon = True
         self._idle_timer.start()
 
@@ -483,34 +479,41 @@ class _ForegroundTab:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        proc, q = self._proc, self._q
+        proc, q = self._proc, queue.Queue()
+        self._q = q
 
         def reader() -> None:
-            for line in proc.stdout:
-                q.put(line.rstrip("\r\n"))
+            try:
+                for line in proc.stdout:
+                    q.put(line.rstrip("\r\n"))
+            except (OSError, ValueError):
+                pass
+            finally:
+                q.put(None)
 
-        self._threading.Thread(target=reader, daemon=True).start()
+        threading.Thread(target=reader, daemon=True).start()
 
     def _ask(self, line: str, timeout: float) -> str | None:
         """한 줄 보내고 한 줄 받는다. 도우미가 멈췄거나 죽었으면 None (다음에 새로 띄운다)."""
-        import queue
-
         with self._lock:
             try:
                 if self._proc is None or self._proc.poll() is not None:
+                    self.close()
                     self._start()
                     timeout = max(timeout, 15)  # 처음 띄울 때는 UI Automation 을 읽어 들이느라 느리다
-                while not self._q.empty():  # 시간 초과로 늦게 온 옛 답은 버린다
-                    self._q.get_nowait()
                 self._proc.stdin.write(line + "\n")
                 self._proc.stdin.flush()
-                return self._q.get(timeout=timeout)
+                answer = self._q.get(timeout=timeout)
+                if answer is None:
+                    self.close()
+                return answer
             except (OSError, ValueError, queue.Empty):
                 self.close()
                 return None
             finally:
                 self._last = time.monotonic()
-                self._arm_idle()
+                if self._proc is not None:
+                    self._arm_idle()
 
     def query(self, timeout: float) -> str | None:
         """맨 앞 창의 선택된 탭 "탭번호|이름", 터미널이 아니면 None."""
@@ -533,19 +536,40 @@ class _ForegroundTab:
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        with self._lock:
+            return self._proc is not None and self._proc.poll() is None
 
     def close(self) -> None:
-        if self._proc is not None:
+        with self._lock:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            proc, self._proc = self._proc, None
+            if proc is None:
+                return
             try:
-                self._proc.kill()  # stdout 이 닫히면서 읽기 스레드도 끝난다
-                self._proc.wait(timeout=5)
-            except Exception:
-                pass
-        self._proc = None
+                proc.kill()
+                proc.wait(timeout=5)
+            finally:
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
 
 
 _fg_tab: _ForegroundTab | None = None
+_fg_lock = threading.Lock()
+
+
+def _tab_helper() -> _ForegroundTab:
+    global _fg_tab
+    with _fg_lock:
+        if _fg_tab is None:
+            _fg_tab = _ForegroundTab()
+            atexit.register(_fg_tab.close)
+        return _fg_tab
 
 
 def foreground_terminal_tab_info(timeout: float = 3.0) -> tuple[str, str] | None:
@@ -553,12 +577,9 @@ def foreground_terminal_tab_info(timeout: float = 3.0) -> tuple[str, str] | None
 
     탭번호는 UIA RuntimeId ("42.x.y.z"): 이름이 바뀌어도 같은 탭이면 같다. 이름은 상태 기호 포함 그대로.
     """
-    global _fg_tab
     if not IS_WINDOWS:
         return None
-    if _fg_tab is None:
-        _fg_tab = _ForegroundTab()
-    ans = _fg_tab.query(timeout)
+    ans = _tab_helper().query(timeout)
     if ans is None:
         return None
     tab_id, _, name = ans.partition("|")

@@ -16,6 +16,69 @@ sys.path.insert(0, str(ROOT))
 import platform_compat as pc
 
 
+class TabStateRegressionTests(unittest.TestCase):
+    def test_empty_id_and_damaged_index_line(self):
+        import hook_agents
+        from hooks import agent_hook
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, CODEX_HOME=tmp):
+            index = Path(tmp, "session_index.jsonl")
+            index.write_text('{"id":"thread","thread_name":"kept"}\n"thread"\n{"id":"thread"\n', encoding="utf-8")
+            for lookup in (agent_hook._codex_title, hook_agents._codex_title):
+                self.assertEqual(lookup("thread"), "kept")
+                with mock.patch("builtins.open") as opened:
+                    self.assertEqual(lookup(""), "")
+                opened.assert_not_called()
+
+    def test_reader_queue_is_private_to_each_helper_process(self):
+        import io
+
+        helper = pc._ForegroundTab()
+        procs = [mock.Mock(stdin=io.StringIO(), stdout=io.StringIO("ok\n")) for _ in range(2)]
+        with mock.patch.object(pc.subprocess, "Popen", side_effect=procs):
+            helper._start()
+            previous = helper._q
+            old_timer = mock.Mock()
+            helper._idle_timer = old_timer
+            helper.close()
+            old_timer.cancel.assert_called_once()
+            self.assertTrue(procs[0].stdin.closed and procs[0].stdout.closed)
+            helper._start()
+            try:
+                previous.put("late answer")
+                self.assertIsNot(previous, helper._q)
+                self.assertEqual(helper._q.get(timeout=2), "ok")
+            finally:
+                helper.close()
+
+    def test_delayed_seen_does_not_ack_replacement_alert(self):
+        import threading
+        from dashboard import Dashboard
+        import hook_agents
+        from remote_herdr import StudioState, Workspace
+
+        deck = Dashboard.__new__(Dashboard)
+        deck._studio_lock = threading.RLock()
+        deck.acked = set()
+        deck.seen_busy = True
+        deck.render = mock.Mock()
+        ws = Workspace("work")
+        ws.add("term", "codex", "attention")
+        deck.set_studio(StudioState(True, [ws]))
+
+        def scanned():
+            next_ws = Workspace("work")
+            next_ws.add("term", "codex", "done")
+            deck.set_studio(StudioState(True, [next_ws]))
+            return ["term"]
+
+        with mock.patch.object(hook_agents, "seen_terms", side_effect=scanned):
+            deck.ack_seen()
+        self.assertFalse(deck.seen_busy)
+        self.assertEqual(deck.studio.done, 1)
+        self.assertEqual(deck.acked, set())
+
+
 class FontTest(unittest.TestCase):
     def test_fonts_exist_and_load(self):
         from PIL import ImageFont

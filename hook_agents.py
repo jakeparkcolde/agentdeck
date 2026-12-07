@@ -15,6 +15,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 
 import platform_compat
 import remote_herdr
@@ -71,6 +72,7 @@ print(json.dumps(out))
 
 # 세션 정보 (term id → 기록) : 눌렀을 때 이동에 쓴다
 _sessions: dict[str, dict] = {}
+_session_lock = threading.RLock()
 LOCAL_HOST = socket.gethostname().split(".")[0]
 
 
@@ -219,11 +221,12 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
 
 
 def state(hosts: list[str | None]) -> StudioState:
+    global _sessions
     items = [d for h in hosts for d in _scan(h)]
     if None in hosts:
         items += _herdr_sessions(items)
     groups: dict[str, Workspace] = {}
-    _sessions.clear()
+    sessions = {}
     for d in sorted(items, key=lambda x: x.get("started", 0)):
         local = d.get("_ssh") is None
         name = d.get("project") or "?"
@@ -231,9 +234,11 @@ def state(hosts: list[str | None]) -> StudioState:
             name = f"{name} · {d.get('host', d['_ssh'])}"
         ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
-        _sessions[term] = d
+        sessions[term] = d
         ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
-    _prune_tab_ids()
+    with _session_lock:
+        _sessions = sessions
+        _prune_tab_ids()
     # 알림·작업 중인 프로젝트를 앞쪽에 (같은 상태면 이름순)
     ordered = sorted(groups.values(), key=lambda w: (-w.attention, -w.done, -w.working, w.name))
     return StudioState(True, ordered, "hooks")
@@ -301,12 +306,20 @@ end tell''')
 def _codex_title(thread_id: str) -> str:
     """Codex 대화 제목 (~/.codex/session_index.jsonl). 새 대화는 완료 알림보다 제목이 늦게 기록돼서,
     훅이 못 적은 제목을 누를 때 다시 찾는다."""
+    if not thread_id:
+        return ""
     path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
     try:
         with open(path, encoding="utf-8") as fp:
             for line in reversed(fp.readlines()):
-                if thread_id in line and json.loads(line).get("id") == thread_id:
-                    return str(json.loads(line).get("thread_name") or "")
+                if thread_id not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("id") == thread_id:
+                    return str(record.get("thread_name") or "")
     except Exception:
         pass
     return ""
@@ -355,9 +368,17 @@ def _tab_key(term: str, d: dict) -> str:
 
 def _prune_tab_ids() -> None:
     """끝난 세션의 탭번호는 버린다."""
-    live = {_tab_key(term, d) for term, d in list(_sessions.items())}
-    for k in [k for k in list(_tab_ids) if k not in live]:
-        _tab_ids.pop(k, None)
+    with _session_lock:
+        live = {_tab_key(term, d) for term, d in _sessions.items()}
+        for key in _tab_ids.keys() - live:
+            del _tab_ids[key]
+
+
+def _remember_tab(term: str, record: dict, tab_id: str) -> None:
+    with _session_lock:
+        current = _sessions.get(term)
+        if current and current.get("pid") == record.get("pid"):
+            _tab_ids[_tab_key(term, record)] = tab_id
 
 
 def seen_terms() -> list[str]:
@@ -372,16 +393,18 @@ def seen_terms() -> list[str]:
         return []
     tab_id, tab = info
     out = []
-    for term, d in list(_sessions.items()):
+    with _session_lock:
+        sessions, known = _sessions, _tab_ids.copy()
+    for term, d in sessions.items():
         if d.get("_ssh") is not None or d.get("platform") != "win32":
             continue
         key = _tab_key(term, d)
-        if tab_id and _tab_ids.get(key) == tab_id:
+        if tab_id and known.get(key) == tab_id:
             out.append(term)
         elif tab and any(platform_compat.tab_matches(tab, t) for t in session_titles(d)):
             out.append(term)
             if tab_id:
-                _tab_ids[key] = tab_id
+                _remember_tab(term, d, tab_id)
     return out
 
 
@@ -427,13 +450,14 @@ def _focus_windows(d: dict, term: str = "") -> bool:
     if app in ("code", "cursor") and cwd and platform_compat.run_cli(app, cwd):
         return True
     titles, key = session_titles(d), _tab_key(term, d)
-    known = _tab_ids.get(key, "")
+    with _session_lock:
+        known = _tab_ids.get(key, "")
     # Codex 는 작업을 백그라운드 프로세스가 해서 어느 창인지(app) 모를 때가 많다 → 제목으로 모든 터미널 창에서 찾는다
     if (titles or known) and app in ("terminal", ""):
         hwnd, tab_id = platform_compat.select_terminal_tab(app_pid if app else 0, titles, tab_id=known)
         if hwnd:
             if tab_id:
-                _tab_ids[key] = tab_id
+                _remember_tab(term, d, tab_id)
             return platform_compat.activate_hwnd(hwnd) or True  # 탭은 골랐다 (앞으로 오기는 Windows 가 막을 수 있음)
     return platform_compat.activate_pid(app_pid)
 

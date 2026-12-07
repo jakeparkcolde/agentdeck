@@ -290,14 +290,19 @@ def _ai_title(transcript: str) -> str:
 
 def _codex_title(thread_id: str) -> str:
     """Codex 대화 제목: ~/.codex/session_index.jsonl 의 thread_name (Windows Terminal 탭 이름은 '제목 | 프로젝트')."""
+    if not thread_id:
+        return ""
     path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
     try:
         with open(path, encoding="utf-8") as fp:
             lines = fp.readlines()
         for line in reversed(lines):  # 같은 대화가 여러 번 기록되면 마지막이 최신
             if thread_id in line:
-                d = json.loads(line)
-                if d.get("id") == thread_id:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("id") == thread_id:
                     return str(d.get("thread_name") or "")
     except Exception:
         pass
