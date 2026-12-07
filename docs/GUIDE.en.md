@@ -121,10 +121,10 @@ What differs on Windows:
 |---|---|
 | Fonts | Malgun Gothic · Segoe UI · Segoe UI Emoji |
 | Screen language (`"ui_lang": "auto"`) | Windows display language |
-| Pressing an agent tile | VS Code · Cursor open that project window; anything else (Windows Terminal, …) brings the session's app window to the front |
+| Pressing an agent tile | VS Code · Cursor open the project; Herdr focuses that agent; other sessions bring their app forward |
 | Machines page | This PC's CPU · memory · disk (remote Macs over SSH as before) |
 | Pomodoro alert | Notification Center toast + sound |
-| Still macOS only | Sound effects, Herdr, presentation mode (slide keys · recording), Mole cleanup, opening the heatmap tab |
+| Still macOS only | Sound effects, presentation mode (slide keys · recording), Mole cleanup, opening the heatmap tab |
 
 ## 3. Screen basics
 
@@ -229,6 +229,7 @@ Sessions **started after installing** show up. Pressing a tile does this:
 |---|---|
 | iTerm2, Terminal | Jumps to that exact tab |
 | VS Code, Cursor | Brings that project window forward |
+| Herdr | Windows reconciles local Herdr addresses against live state. macOS focuses the app and terminal address recorded by the hook. |
 | Ghostty and other apps | Brings the app forward |
 | Another Mac | Display only |
 
@@ -407,6 +408,7 @@ Everything lives in `config.json`. **Anything you leave out is turned off.** Res
   "higgsfield": {"enabled": false}, // Higgsfield credits (page 2)
   "aquarium_fish": 14,          // number of fish in the aquarium
   "agent_source": "hooks",      // agent view: "hooks" or "herdr"
+  "herdr_sessions": true,       // include local live Herdr sessions in Windows hooks mode
   "hooks": {
     "hosts": [null, "studio"]   // where to read hook state (null = this Mac)
   },

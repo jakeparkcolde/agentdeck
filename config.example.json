@@ -4,6 +4,7 @@
     "driver": "auto"
   },
   "agent_source": "hooks",
+  "herdr_sessions": true,
   "hooks": {
     "hosts": [
       null

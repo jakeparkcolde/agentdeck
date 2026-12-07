@@ -219,6 +219,92 @@ def activate_pid(pid: int) -> bool:
     return activate_hwnd(found[0]) if found else False
 
 
+def _image_name(pid: int) -> str:
+    """Windows: 프로세스 실행 파일 이름(소문자). 모르면 빈 문자열."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+        ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+        return buf.value.rsplit("\\", 1)[-1].lower() if ok else ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def find_app_window(exe: str) -> int:
+    """Windows: 실행 파일 이름이 같은 보이는 최상위 창의 핸들. 없으면 0."""
+    if not IS_WINDOWS or not exe:
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    want, found = exe.lower(), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4) or not user32.GetWindowTextLengthW(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _image_name(pid.value) == want:
+            found.append(hwnd)
+            return False
+        return True
+
+    user32.EnumWindows(each, 0)
+    return found[0] if found else 0
+
+
+def _herdr_executable(folder: str, exe: str) -> str:
+    local = os.environ.get("LOCALAPPDATA", "")
+    directories = [os.path.join(local, "Programs", folder)] if os.path.isabs(local) else []
+    directories.extend(p for p in os.get_exec_path() if os.path.isabs(p))
+    for directory in directories:
+        path = os.path.join(directory, exe)
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def herdr_app() -> str:
+    """Herdr 데스크톱 앱/CLI. macOS와 Windows 기본 설치 위치를 우선한다."""
+    if IS_WINDOWS:
+        return _herdr_executable("herdr-app", "herdr-app.exe")
+    else:
+        path = os.path.expanduser("~/.local/bin/herdr-app")
+    return path if os.path.exists(path) else (shutil.which("herdr-app") or path)
+
+
+def herdr_core() -> str:
+    """herdr-core CLI(hc). macOS와 Windows 기본 설치 위치를 우선한다."""
+    if IS_WINDOWS:
+        return _herdr_executable("herdr-core", "hc.exe")
+    else:
+        path = os.path.expanduser("~/.local/bin/hc")
+    return path if os.path.exists(path) else (shutil.which("hc") or path)
+
+
+def raise_herdr() -> bool:
+    """Herdr 창을 맨 앞으로 가져오고, 실행 중이 아니면 연다."""
+    if IS_WINDOWS:
+        hwnd = find_app_window("herdr-app.exe")
+        if hwnd:
+            activate_hwnd(hwnd)
+            return True
+        path = herdr_app()
+        return bool(path) and open_target(path)
+    try:
+        return subprocess.run(["open", "-a", "Herdr"], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
+
+
 def activate_hwnd(hwnd: int) -> bool:
     """Windows: 창 하나를 맨 앞으로 (최소화돼 있으면 복원)."""
     if not IS_WINDOWS or not hwnd:

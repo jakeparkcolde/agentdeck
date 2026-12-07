@@ -18,10 +18,12 @@ import subprocess
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 
+import platform_compat
 from config import AGENT_SOURCE, HOOK_HOSTS, STUDIO_ENABLED, STUDIO_HOST, TOWER_MAIN_TAB as _TAB, TOWER_SPACE as _SPACE
 
 HOST = STUDIO_HOST  # Herdr 에이전트가 도는 컴퓨터 (config.json studio.host)
-HERDR_APP = os.path.expanduser("~/.local/bin/herdr-app")
+HERDR_APP = platform_compat.herdr_app()
+HC = platform_compat.herdr_core()
 REMOTE_CMD = "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; herdr-core ls --json"
 AGENTS = {"claude-code": "C", "codex": "X", "antigravity": "A"}
 ATTENTION = {"blocked", "error"}
@@ -221,9 +223,37 @@ def tower_split(ws: Workspace) -> tuple[list[Member], Workspace]:
     return panes, rest
 
 
+def _json(cmd: list[str]) -> dict | None:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=5,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return json.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def local_terminals() -> list[dict]:
+    """이 컴퓨터의 herdr-core 가 관리하는 살아 있는 터미널. CLI가 없으면 빈 목록."""
+    if not os.path.exists(HC):
+        return []
+    d = _json([HC, "ls", "--json"]) or {}
+    return [t for t in d.get("terminals") or [] if t.get("state") == "live"
+            and isinstance(t.get("address"), str) and t["address"] and "/" not in t["address"]]
+
+
+def foreground_pid(terminal: str) -> int:
+    """그 터미널 맨 앞에서 도는 프로세스(에이전트)의 pid. 모르면 0."""
+    d = _json([HC, "get", terminal, "--json"]) or {}
+    try:
+        return int((d.get("foreground") or {}).get("pid") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _do(*args: str) -> bool:
     try:
-        r = subprocess.run([HERDR_APP, "do", *args], capture_output=True, text=True, timeout=10)
+        r = subprocess.run([HERDR_APP, "do", *args], capture_output=True, text=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return '"ok": true' in r.stdout
     except Exception:
         return False
@@ -292,9 +322,9 @@ def child_kinds(meta: TowerMeta, m: Member) -> list[tuple[str, str | None]]:
 
 def focus_terminal(term: str) -> bool:
     """특정 에이전트(pane)를 보여주고 Herdr 창을 앞으로."""
-    ok = _do("agent.focus", "--terminal", term)
-    subprocess.run(["open", "-a", "Herdr"], timeout=10)
-    return ok
+    if not platform_compat.raise_herdr():
+        return False
+    return _do("agent.focus", "--terminal", term)
 
 
 def zoom_pane(term: str, pane: str | None, unzoom: str | None = None) -> bool:
@@ -307,14 +337,14 @@ def zoom_pane(term: str, pane: str | None, unzoom: str | None = None) -> bool:
     ok = _do("agent.focus", "--terminal", term)
     if pane:
         ok = _do("pane.zoom", "--pane", pane) and ok
-    subprocess.run(["open", "-a", "Herdr"], timeout=10)
+    platform_compat.raise_herdr()
     return ok
 
 
 def unzoom_pane(pane: str) -> bool:
     """확대한 pane 을 원래 배치로 (Herdr 창도 앞으로)."""
     ok = _do("pane.zoom", "--pane", pane)
-    subprocess.run(["open", "-a", "Herdr"], timeout=10)
+    platform_compat.raise_herdr()
     return ok
 
 
@@ -347,7 +377,7 @@ def focus(ws: Workspace, step: int = 0) -> bool:
         ok = _do("space.select", "--id", ws.space_id)
     else:
         return False
-    subprocess.run(["open", "-a", "Herdr"], timeout=10)
+    platform_compat.raise_herdr()
     return ok
 
 
