@@ -25,8 +25,10 @@ import market
 from aquarium import Aquarium
 from games import Games
 
-from config import CFG
+from config import AGENT_SOURCE, CFG
 from i18n import t
+import hook_agents
+import platform_compat
 import parcels
 import parcels_import
 import web_credits
@@ -73,6 +75,9 @@ ARM_SEC = 10  # 길게 한 번 누른 뒤 확인 대기 시간
 MACHINE_POLL_SEC = 60
 STUDIO_POLL_SEC = 5
 REPEAT_WINDOW = 30  # 같은 칸 반복 누름으로 보는 시간(초)
+# Windows · 훅 방식: 깜빡이는 세션의 Windows Terminal 탭을 맨 앞에서 보고 있으면 확인한 것으로 친다 (config "seen_ack": false 로 끔)
+SEEN_ACK = platform_compat.IS_WINDOWS and AGENT_SOURCE == "hooks" and CFG.get("seen_ack", True)
+SEEN_POLL_SEC = 2
 
 
 def signature(s: StudioState) -> tuple:
@@ -173,8 +178,10 @@ class Dashboard:
         self.blink_on = False
         self.machines: list[MachineStat] = []
         self.machines_at = 0.0
+        self._studio_lock = threading.RLock()
         self.raw_studio = StudioState(False, [])  # Herdr 원본 상태
         self.acked: set[tuple[str, str]] = set()  # 눌러서 확인한 알림 (터미널, 상태)
+        self.seen_busy = False  # ack_seen 이 도는 중 (겹쳐 돌지 않게)
         self.last_focus: tuple[str, int, float] = ("", 0, 0.0)  # (스페이스 이름, 누른 횟수, 시각)
         self.row_names: list[str] = []  # 3페이지 가운데 줄 스튜디오 순서
         self.row_lock_until = 0.0
@@ -815,8 +822,9 @@ class Dashboard:
             panes, _ = tower_split(tower)
             if idx < len(panes):
                 m = panes[idx]
-                self.acked |= {(m.term, "attention"), (m.term, "done")}
-                self.set_studio(self.raw_studio)
+                with self._studio_lock:
+                    self.acked |= {(m.term, "attention"), (m.term, "done")}
+                    self.set_studio(self.raw_studio)
                 self.render()
                 # 처음 누름: 이동 + 확대 / 같은 pane 다시 누름: 원래 배치로
                 if self.zoomed_pane and self.zoomed_pane == m.pane:
@@ -841,18 +849,40 @@ class Dashboard:
         self.last_focus = (ws.name, step, time.time())
         self.row_lock_until = time.time() + REPEAT_WINDOW  # 반복 누름 동안 칸 위치 고정
         # 원본 상태 기준으로 이 스페이스 알림을 확인 처리 → 깜빡임 즉시 끄기
-        raw = next((w for w in self.raw_studio.workspaces if w.name == ws.name), ws)
-        self.acked |= alert_keys(raw)
-        self.set_studio(self.raw_studio)
+        with self._studio_lock:
+            raw = next((w for w in self.raw_studio.workspaces if w.name == ws.name), ws)
+            self.acked |= alert_keys(raw)
+            self.set_studio(self.raw_studio)
         self.render()
         self.pool.submit(focus, raw, step)
 
     def set_studio(self, raw: StudioState) -> None:
         """원본 상태 저장 + 이미 사라진 알림의 확인 기록 정리 + 확인한 알림 제외한 화면용 상태."""
-        self.raw_studio = raw
-        current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
-        self.acked &= current
-        self.studio = apply_ack(raw, self.acked)
+        with self._studio_lock:
+            self.raw_studio = raw
+            current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
+            self.acked &= current
+            self.studio = apply_ack(raw, self.acked)
+
+    def ack_seen(self) -> None:
+        """(백그라운드) 깜빡이는 세션의 탭을 맨 앞에서 보고 있으면 덱에서 누른 것처럼 확인 처리한다."""
+        try:
+            with self._studio_lock:
+                raw = self.raw_studio
+            terms = hook_agents.seen_terms()
+            with self._studio_lock:
+                if self.raw_studio is not raw:
+                    return
+                current = set().union(*(alert_keys(w) for w in raw.workspaces))
+                new = ({(t, k) for t in terms for k in ("attention", "done")} & current) - self.acked
+                if not new:
+                    return
+                self.acked |= new
+                self.set_studio(raw)
+            self.render()
+        finally:
+            with self._studio_lock:
+                self.seen_busy = False
 
     # ---- 화면 ----
     def clock_status(self) -> list[tuple[str, str]]:
@@ -1042,6 +1072,12 @@ class Dashboard:
                     if signature(new) != signature(self.raw_studio):
                         self.set_studio(new)
                         dirty = True
+                # 깜빡이는 칸이 있을 때만: 그 세션 탭을 보고 있으면 확인 처리 (백그라운드, 화면 갱신을 막지 않게)
+                if SEEN_ACK and sec % SEEN_POLL_SEC == 0:
+                    with self._studio_lock:
+                        if not self.seen_busy and (self.studio.attention or self.studio.done):
+                            self.seen_busy = True
+                            self.pool.submit(self.ack_seen)
                 if self.pomo.check_finished():  # 타이머 끝: 알림 + 5페이지로
                     notify_done(self.pomo.duration / 60)
                     self.page, dirty = 5, True

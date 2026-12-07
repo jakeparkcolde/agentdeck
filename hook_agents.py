@@ -15,6 +15,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 
 import platform_compat
 import remote_herdr
@@ -71,6 +72,7 @@ print(json.dumps(out))
 
 # 세션 정보 (term id → 기록) : 눌렀을 때 이동에 쓴다
 _sessions: dict[str, dict] = {}
+_session_lock = threading.RLock()
 LOCAL_HOST = socket.gethostname().split(".")[0]
 
 
@@ -219,11 +221,12 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
 
 
 def state(hosts: list[str | None]) -> StudioState:
+    global _sessions
     items = [d for h in hosts for d in _scan(h)]
     if None in hosts:
         items += _herdr_sessions(items)
     groups: dict[str, Workspace] = {}
-    _sessions.clear()
+    sessions = {}
     for d in sorted(items, key=lambda x: x.get("started", 0)):
         local = d.get("_ssh") is None
         name = d.get("project") or "?"
@@ -231,8 +234,11 @@ def state(hosts: list[str | None]) -> StudioState:
             name = f"{name} · {d.get('host', d['_ssh'])}"
         ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
-        _sessions[term] = d
+        sessions[term] = d
         ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)))
+    with _session_lock:
+        _sessions = sessions
+        _prune_tab_ids()
     # 알림·작업 중인 프로젝트를 앞쪽에 (같은 상태면 이름순)
     ordered = sorted(groups.values(), key=lambda w: (-w.attention, -w.done, -w.working, w.name))
     return StudioState(True, ordered, "hooks")
@@ -253,7 +259,7 @@ def focus_session(term: str) -> bool:
     if addr and "/" not in addr and not _other_app(d):
         return remote_herdr.focus_terminal(addr)
     if d.get("platform") == "win32":
-        return _focus_windows(d)
+        return _focus_windows(d, term)
     bundle, tty, cwd = d.get("bundle", ""), d.get("tty", ""), d.get("cwd", "")
     dev = f"/dev/{tty}" if tty and tty not in ("??", "-") else ""
     if bundle == "com.googlecode.iterm2" and dev:
@@ -297,6 +303,111 @@ end tell''')
     return False
 
 
+def _codex_title(thread_id: str) -> str:
+    """Codex 대화 제목 (~/.codex/session_index.jsonl). 새 대화는 완료 알림보다 제목이 늦게 기록돼서,
+    훅이 못 적은 제목을 누를 때 다시 찾는다."""
+    if not thread_id:
+        return ""
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
+    try:
+        with open(path, encoding="utf-8") as fp:
+            for line in reversed(fp.readlines()):
+                if thread_id not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("id") == thread_id:
+                    return str(record.get("thread_name") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def session_title(d: dict) -> str:
+    """세션의 Windows Terminal 탭 제목 (Claude: 훅이 적은 ai-title, Codex: 없으면 session_index 에서)."""
+    if d.get("title") or d.get("agent") != "codex":
+        return d.get("title") or ""
+    # Codex 하위 에이전트는 자기 탭이 없다 → 그것을 띄운 대화의 탭
+    return _codex_title(d.get("session", "")) or (_codex_title(d["parent"]) if d.get("parent") else "")
+
+
+def _claude_session_name(pid: int) -> str:
+    """Claude Code 의 세션 이름 (예: myproject-6e, ~/.claude/sessions/<pid>.json 의 name).
+    탭 이름이 대화 제목 대신 이 이름으로 바뀌어 있을 때가 있다."""
+    if not pid:
+        return ""
+    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    try:
+        with open(os.path.join(root, "sessions", f"{int(pid)}.json"), encoding="utf-8") as fp:
+            rec = json.load(fp)
+        return str(rec.get("name") or "") if int(rec.get("pid") or 0) == int(pid) else ""
+    except Exception:
+        return ""
+
+
+def session_titles(d: dict) -> list[str]:
+    """탭 이름 후보: 대화 제목, 그다음 Claude Code 세션 이름."""
+    out = [session_title(d)]
+    if d.get("agent") == "claude-code":
+        out.append(_claude_session_name(int(d.get("pid") or 0)))
+    return [t for t in dict.fromkeys(out) if t]
+
+
+# Windows Terminal: 세션 → 마지막으로 찾은 탭의 탭번호(UIA RuntimeId).
+# 처음엔 탭 이름(= 대화 제목)으로 찾고, 찾은 탭의 번호를 기억해 두면 그 뒤로 탭 이름이 바뀌어도(직접 이름 바꾸기,
+# ssh 등이 제목을 덮어씀) 그 탭으로 간다. 번호는 탭이 닫히거나 터미널을 다시 켜면 사라지고, 그때는 이름으로 다시 찾는다.
+_tab_ids: dict[str, str] = {}
+
+
+def _tab_key(term: str, d: dict) -> str:
+    """기억 키. pid 를 넣어서 같은 세션을 다른 탭에서 resume 하면(새 프로세스) 옛 탭을 쓰지 않는다."""
+    return f"{term}@{d.get('pid') or 0}"
+
+
+def _prune_tab_ids() -> None:
+    """끝난 세션의 탭번호는 버린다."""
+    with _session_lock:
+        live = {_tab_key(term, d) for term, d in _sessions.items()}
+        for key in _tab_ids.keys() - live:
+            del _tab_ids[key]
+
+
+def _remember_tab(term: str, record: dict, tab_id: str) -> None:
+    with _session_lock:
+        current = _sessions.get(term)
+        if current and current.get("pid") == record.get("pid"):
+            _tab_ids[_tab_key(term, record)] = tab_id
+
+
+def seen_terms() -> list[str]:
+    """Windows: 사람이 이미 본 세션들 = 맨 앞에 있는 Windows Terminal 탭에서 도는 세션들
+    (덱에서 누른 것처럼 알림을 확인한 것으로 친다).
+
+    기억해 둔 탭번호가 같으면 이름이 달라도 그 탭, 아니면 이름이 같은 탭 (이때 탭번호를 새로 기억)."""
+    if not platform_compat.IS_WINDOWS:
+        return []
+    info = platform_compat.foreground_terminal_tab_info()
+    if not info:
+        return []
+    tab_id, tab = info
+    out = []
+    with _session_lock:
+        sessions, known = _sessions, _tab_ids.copy()
+    for term, d in sessions.items():
+        if d.get("_ssh") is not None or d.get("platform") != "win32":
+            continue
+        key = _tab_key(term, d)
+        if tab_id and known.get(key) == tab_id:
+            out.append(term)
+        elif tab and any(platform_compat.tab_matches(tab, t) for t in session_titles(d)):
+            out.append(term)
+            if tab_id:
+                _remember_tab(term, d, tab_id)
+    return out
+
+
 _hook_mod = None
 
 
@@ -329,14 +440,25 @@ def _window_app(pid: int) -> tuple[int, str]:
         return 0, ""
 
 
-def _focus_windows(d: dict) -> bool:
-    """Windows: VS Code · Cursor 는 그 프로젝트 창을 열고, 그 밖(Windows Terminal 등)은 세션이 도는 앱 창을 앞으로."""
+def _focus_windows(d: dict, term: str = "") -> bool:
+    """Windows: VS Code · Cursor 는 그 프로젝트 창을 열고, Windows Terminal 은 그 세션의 탭을 골라 앞으로
+    (기억해 둔 탭, 없으면 같은 이름의 탭), 그 밖은 앱 창을 앞으로."""
     app, cwd, app_pid = d.get("app", ""), d.get("cwd", ""), int(d.get("app_pid") or 0)
     if not app and not app_pid and d.get("pid"):
         # 기록에 앱이 없다 (예전 훅이 쓴 기록, 또는 그때 창이 없었음): 지금 다시 찾는다
         app_pid, app = _window_app(int(d["pid"]))
     if app in ("code", "cursor") and cwd and platform_compat.run_cli(app, cwd):
         return True
+    titles, key = session_titles(d), _tab_key(term, d)
+    with _session_lock:
+        known = _tab_ids.get(key, "")
+    # Codex 는 작업을 백그라운드 프로세스가 해서 어느 창인지(app) 모를 때가 많다 → 제목으로 모든 터미널 창에서 찾는다
+    if (titles or known) and app in ("terminal", ""):
+        hwnd, tab_id = platform_compat.select_terminal_tab(app_pid if app else 0, titles, tab_id=known)
+        if hwnd:
+            if tab_id:
+                _remember_tab(term, d, tab_id)
+            return platform_compat.activate_hwnd(hwnd) or True  # 탭은 골랐다 (앞으로 오기는 Windows 가 막을 수 있음)
     return platform_compat.activate_pid(app_pid)
 
 

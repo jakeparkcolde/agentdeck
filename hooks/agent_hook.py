@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -269,12 +270,70 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
     }
 
 
+def _ai_title(transcript: str) -> str:
+    """Claude Code 가 붙인 대화 제목 (transcript 의 마지막 ai-title). Windows Terminal 탭 이름과 같다.
+
+    transcript 는 수 MB 가 될 수 있어 끝부분만 읽는다 (ai-title 은 대화 중 자주 다시 기록된다).
+    """
+    try:
+        with open(transcript, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            fp.seek(max(0, fp.tell() - 512 * 1024))
+            tail = fp.read().decode("utf-8", "replace")
+        for line in reversed(tail.splitlines()):
+            if '"ai-title"' in line:
+                return str(json.loads(line).get("aiTitle") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _codex_title(thread_id: str) -> str:
+    """Codex 대화 제목: ~/.codex/session_index.jsonl 의 thread_name (Windows Terminal 탭 이름은 '제목 | 프로젝트')."""
+    if not thread_id:
+        return ""
+    path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
+    try:
+        with open(path, encoding="utf-8") as fp:
+            lines = fp.readlines()
+        for line in reversed(lines):  # 같은 대화가 여러 번 기록되면 마지막이 최신
+            if thread_id in line:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("id") == thread_id:
+                    return str(d.get("thread_name") or "")
+    except Exception:
+        pass
+    return ""
+
+
 def _codex_has_rollout(thread_id: str) -> bool:
     """Codex 가 대화 기록(rollout)을 남긴 대화인지. 내부 보조 대화(제목 생성 등)는 기록이 없고 탭도 없다."""
     import glob
 
     root = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions")
     return bool(glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{thread_id}.jsonl")))
+
+
+def _codex_parent(thread_id: str) -> str:
+    """Codex 하위 에이전트 대화면 그것을 띄운 대화의 id, 아니면 "".
+
+    하위 에이전트도 대화 기록(rollout)은 남기지만 탭은 없고 제목도 없다. 기록 첫 줄(session_meta)의
+    parent_thread_id 로 알아본다 (첫 줄은 지시문까지 들어 있어 길다 → 앞부분만 읽는다).
+    """
+    import glob
+
+    root = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions")
+    try:
+        path = glob.glob(os.path.join(root, "*", "*", "*", f"rollout-*{thread_id}.jsonl"))[0]
+        with open(path, "rb") as fp:
+            head = fp.read(8192).decode("utf-8", "replace")
+        m = re.search(r'"parent_thread_id"\s*:\s*"([^"]+)"', head.split("\n", 1)[0])
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
 
 def claude() -> None:
@@ -297,6 +356,10 @@ def claude() -> None:
         return
     rec = _base("claude-code", session, d.get("cwd") or os.getcwd())
     rec.update(status=status, event=ev)
+    if IS_WINDOWS and d.get("transcript_path"):
+        title = _ai_title(d["transcript_path"])
+        if title:  # 없으면 예전 값을 유지 (_write 가 이전 기록과 합친다)
+            rec["title"] = title  # 눌렀을 때 Windows Terminal 의 같은 이름 탭으로 이동
     _write(rec)
 
 
@@ -317,6 +380,14 @@ def codex(argv: list[str]) -> None:
         session = d.get("thread-id") or d.get("turn-id") or "unknown"
         rec = _base("codex", session, d.get("cwd") or os.getcwd())
         rec.update(status="done", event="agent-turn-complete")
+        if IS_WINDOWS and d.get("thread-id"):
+            title = _codex_title(d["thread-id"])
+            if title:
+                rec["title"] = title  # 눌렀을 때 Windows Terminal 의 그 탭으로
+            parent = _codex_parent(d["thread-id"])
+            if parent:
+                # 하위 에이전트: 자기 탭이 없다. 알림(깜빡임)은 띄운 대화만 내고, 누르면 그 대화의 탭으로 간다
+                rec.update(parent=parent, top=False)
         _write(rec)
     if forward[:-1]:  # 기존 연동(예: Computer Use) 그대로 실행
         try:
