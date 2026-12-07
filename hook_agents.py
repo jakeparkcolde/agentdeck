@@ -117,6 +117,8 @@ def _other_app(d: dict) -> bool:
     app = (d.get("app") or "").lower()
     bundle = (d.get("bundle") or "").lower()
     program = (d.get("term_program") or "").lower()
+    if program == "vscode":
+        return True
     if app:
         return app not in ("herdr", "herdr-app")
     if bundle:
@@ -167,7 +169,8 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
         addr, agent = t["address"], t.get("agent")
         live.add(addr)
         available = [d for d in local if id(d) not in matched and d.get("agent") == agent]
-        candidates = [d for d in available if d.get("herdr_terminal") == addr]
+        exact = [d for d in available if d.get("herdr_terminal") == addr]
+        candidates = [d for d in exact if same_context(d, t)]
         pid = 0
         if not candidates:
             unbound = [d for d in available if not d.get("herdr_terminal")]
@@ -185,6 +188,8 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
                 unique = by_space or context
                 if len(unique) == 1:
                     candidates = unique
+            if not candidates:
+                candidates = exact
         if candidates:
             best = max(candidates, key=lambda d: (d.get("project") == space_of(t), same_context(d, t),
                                                   bool(d.get("top", True)), float(d.get("updated") or 0)))

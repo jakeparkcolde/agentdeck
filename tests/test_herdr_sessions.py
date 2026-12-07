@@ -220,6 +220,20 @@ class HerdrSessionsTest(unittest.TestCase):
         self.assertEqual(sessions["local:child"]["status"], "working")
         self.assertNotIn("local:wrong", sessions)
 
+    def test_conflicting_inherited_address_yields_to_actual_owner(self):
+        hooks = [
+            {"id": "wrong", "agent": "codex", "status": "done", "project": "alpha",
+             "herdr_terminal": "t4", "updated": 999},
+            {"id": "owner", "agent": "codex", "status": "done", "project": "beta",
+             "app": "herdr", "pid": 400},
+            {"id": "editor", "agent": "codex", "status": "done", "project": "beta",
+             "app": "herdr", "term_program": "vscode", "herdr_terminal": "t4"},
+        ]
+        _, sessions, _ = self.run_state(hooks, {"t4": 400})
+        self.assertEqual(sessions["local:owner"]["herdr_terminal"], "t4")
+        self.assertEqual(sessions["local:editor"]["status"], "done")
+        self.assertNotIn("local:wrong", sessions)
+
     def test_exact_match_and_empty_hooks_skip_pid_probes(self):
         import hook_agents
         hook = {"id": "exact", "agent": "codex", "status": "idle", "project": "beta",
