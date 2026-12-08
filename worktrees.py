@@ -27,7 +27,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass
 
-from config import LEAD_PANE, STUDIO, STUDIO_ENABLED, STUDIO_HOST, WORKTREE_GLOBS
+from config import CFG, LEAD_PANE, STUDIO, STUDIO_ENABLED, STUDIO_HOST, WORKTREE_GLOBS
 from i18n import t
 
 HOST = STUDIO_HOST
@@ -85,6 +85,8 @@ class Worktree:
     base: str
     ahead: int | None
     agents: list[dict]
+    source: str = "herdr"
+    selector: str = ""
 
     @property
     def working(self) -> bool:
@@ -105,7 +107,7 @@ class Worktree:
     @property
     def can_remove(self) -> bool:
         """삭제는 변경 없음 + 기준 브랜치에 모두 반영 + 에이전트 없음 일 때만."""
-        return self.state == "정리 가능" and not self.agents
+        return self.source == "herdr" and self.state == "정리 가능" and not self.agents
 
     def age_text(self) -> str:
         if self.age_h is None:
@@ -119,6 +121,9 @@ ORDER = {"방치": 0, "정리 가능": 1, "오래됨": 2, "작업": 3, "정상":
 
 
 def worktrees() -> list[Worktree] | None:
+    if (CFG.get("worktrees") or {}).get("source") == "orca":
+        from orca_worktrees import collect
+        return collect()
     if not STUDIO_HOST or not WORKTREE_GLOBS:
         return None
     try:
@@ -185,6 +190,8 @@ def _label(t: dict) -> str:
 
 
 def ask_tower(w: Worktree) -> tuple[bool, str]:
+    if w.source == "orca":
+        return False, t("Orca에서 정리하세요", "Manage in Orca")
     ahead = w.ahead if w.ahead is not None else "?"
     msg = t(f"[D200 워크트리 정리 요청] {w.path} (브랜치 {w.branch}, 커밋 안 한 변경 {w.dirty}개, "
             f"기준 {w.base or '없음'} 대비 앞선 커밋 {ahead}개, "

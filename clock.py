@@ -130,6 +130,8 @@ def render_worktree_summary(items, hint: str = "눌러서 워크트리 보기") 
     d.text((24, 30), "워크트리", font=_kr(26, 6), fill="#bb9af7", anchor="lm")
     if items is None:
         d.text((24, 100), "연결 안 됨", font=_kr(40, 4), fill="#f7768e", anchor="lm")
+    elif not items:
+        d.text((24, 100), "워크트리 없음", font=_kr(34, 4), fill="#e6e9f5", anchor="lm")
     else:
         d.text((24, 100), str(len(items)), font=_sf(96, b"Semibold"), fill="#e6e9f5", anchor="lm")
         counts: dict[str, int] = {}
