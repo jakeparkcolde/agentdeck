@@ -69,7 +69,8 @@ A macOS dashboard that drives the Ulanzi D200 directly, without the vendor app
 ### 3 · Agent activity
 Agent status and running count per project
 - 🟨 needs decision · 🟩 finished → **blinks**; press to jump to that window
-- Collected through hooks wherever agents run: **VS Code, Cursor, iTerm, Ghostty, Terminal**
+- Collected through hooks wherever agents run: **VS Code, Cursor, iTerm, Ghostty, Terminal, Herdr**
+- Windows hooks mode reconciles local Herdr sessions against live state. macOS hooks mode uses the app and terminal address recorded by the hook.
 - Reads **Rex OSC 7501 status directly** and jumps to the exact session, tab and pane
 - [Herdr](https://herdr.dev) users get extras such as zooming lead panes
 

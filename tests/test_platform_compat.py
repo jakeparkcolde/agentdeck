@@ -16,6 +16,84 @@ sys.path.insert(0, str(ROOT))
 import platform_compat as pc
 
 
+class TabStateRegressionTests(unittest.TestCase):
+    def test_empty_id_and_damaged_index_line(self):
+        import hook_agents
+        from hooks import agent_hook
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, CODEX_HOME=tmp):
+            index = Path(tmp, "session_index.jsonl")
+            index.write_text('{"id":"thread","thread_name":"kept"}\n"thread"\n{"id":"thread"\n', encoding="utf-8")
+            for lookup in (agent_hook._codex_title, hook_agents._codex_title):
+                self.assertEqual(lookup("thread"), "kept")
+                with mock.patch("builtins.open") as opened:
+                    self.assertEqual(lookup(""), "")
+                opened.assert_not_called()
+
+    def test_reader_queue_is_private_to_each_helper_process(self):
+        import io
+
+        helper = pc._ForegroundTab()
+        procs = [mock.Mock(stdin=io.StringIO(), stdout=io.StringIO("ok\n")) for _ in range(2)]
+        with mock.patch.object(pc.subprocess, "Popen", side_effect=procs):
+            helper._start()
+            previous = helper._q
+            old_timer = mock.Mock()
+            helper._idle_timer = old_timer
+            helper.close()
+            old_timer.cancel.assert_called_once()
+            self.assertEqual(previous.get(timeout=2), "ok")
+            self.assertIsNone(previous.get(timeout=2))
+            self.assertTrue(procs[0].stdin.closed and procs[0].stdout.closed)
+            helper._start()
+            try:
+                previous.put("late answer")
+                self.assertIsNot(previous, helper._q)
+                self.assertEqual(helper._q.get(timeout=2), "ok")
+            finally:
+                helper.close()
+
+    def test_query_timeout_survives_process_cleanup_timeout(self):
+        import queue
+
+        helper = pc._ForegroundTab()
+        proc = helper._proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("powershell", 5)
+        helper._q = queue.Queue()
+        self.assertIsNone(helper.query(timeout=0))
+        self.assertIsNone(helper._proc)
+        proc.stdin.close.assert_called_once()
+        proc.stdout.close.assert_not_called()
+
+    def test_delayed_seen_does_not_ack_replacement_alert(self):
+        import threading
+        from dashboard import Dashboard
+        import hook_agents
+        from remote_herdr import StudioState, Workspace
+
+        deck = Dashboard.__new__(Dashboard)
+        deck._studio_lock = threading.RLock()
+        deck.acked = set()
+        deck.seen_busy = True
+        deck.render = mock.Mock()
+        ws = Workspace("work")
+        ws.add("term", "codex", "attention")
+        deck.set_studio(StudioState(True, [ws]))
+
+        def scanned():
+            next_ws = Workspace("work")
+            next_ws.add("term", "codex", "done")
+            deck.set_studio(StudioState(True, [next_ws]))
+            return ["term"]
+
+        with mock.patch.object(hook_agents, "seen_terms", side_effect=scanned):
+            deck.ack_seen()
+        self.assertFalse(deck.seen_busy)
+        self.assertEqual(deck.studio.done, 1)
+        self.assertEqual(deck.acked, set())
+
+
 class FontTest(unittest.TestCase):
     def test_fonts_exist_and_load(self):
         from PIL import ImageFont
@@ -290,7 +368,7 @@ class WindowsHookTest(unittest.TestCase):
         codex_home.mkdir()
         (codex_home / "session_index.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
             {"id": "th-1", "thread_name": "옛 이름"}, {"id": "th-2", "thread_name": "다른 대화"},
-            {"id": "th-1", "thread_name": "geon4 구현 및 검증 진행"}]), encoding="utf-8")
+            {"id": "th-1", "thread_name": "demo 구현 및 검증 진행"}]), encoding="utf-8")
         day = codex_home / "sessions" / "2026" / "11" / "21"
         day.mkdir(parents=True)
         (day / "rollout-2026-11-21T23-19-50-th-1.jsonl").write_text("{}")  # th-1 만 기록이 있는 진짜 대화
@@ -301,7 +379,7 @@ class WindowsHookTest(unittest.TestCase):
             subprocess.run(pc.python_cmd() + [str(ROOT / "hooks" / "agent_hook.py"), "codex", payload],
                            env=env, timeout=30)
         rec = json.loads((agents / "codex-th-1.json").read_text())
-        self.assertEqual(rec["title"], "geon4 구현 및 검증 진행")
+        self.assertEqual(rec["title"], "demo 구현 및 검증 진행")
         self.assertEqual(rec["status"], "done")
         self.assertFalse((agents / "codex-th-aux.json").exists(), "aux thread without rollout must be skipped")
 
@@ -348,8 +426,8 @@ class WindowsHookTest(unittest.TestCase):
 
     def test_tab_matches(self):
         self.assertTrue(pc.tab_matches("◐ jakeparkcolde-agentdeck D200H 포팅", "jakeparkcolde-agentdeck D200H 포팅"))
-        self.assertTrue(pc.tab_matches("geon4 구현 및 검증 진행 | geon4", "geon4 구현 및 검증 진행"))  # Codex
-        self.assertFalse(pc.tab_matches("geon4 구현", "geon4"))  # 앞부분만 같으면 다른 탭
+        self.assertTrue(pc.tab_matches("demo 구현 및 검증 진행 | demo", "demo 구현 및 검증 진행"))  # Codex
+        self.assertFalse(pc.tab_matches("demo 구현", "demo"))  # 앞부분만 같으면 다른 탭
         self.assertFalse(pc.tab_matches("PowerShell", ""))
 
     def test_seen_terms_picks_sessions_of_foreground_tab(self):

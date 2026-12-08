@@ -259,7 +259,8 @@ def local_terminals() -> list[dict]:
     if not os.path.exists(HC):
         return []
     d = _json([HC, "ls", "--json"]) or {}
-    return [t for t in d.get("terminals") or [] if t.get("state") == "live" and t.get("address")]
+    return [t for t in d.get("terminals") or [] if t.get("state") == "live"
+            and isinstance(t.get("address"), str) and t["address"] and "/" not in t["address"]]
 
 
 def foreground_pid(terminal: str) -> int:
@@ -362,9 +363,9 @@ def child_kinds(meta: TowerMeta, m: Member) -> list[tuple[str, str | None]]:
 
 def focus_terminal(term: str) -> bool:
     """특정 에이전트(pane)를 보여주고 Herdr 창을 앞으로."""
-    ok = _do("agent.focus", "--terminal", term)
-    platform_compat.raise_herdr()
-    return ok
+    if not platform_compat.raise_herdr():
+        return False
+    return _do("agent.focus", "--terminal", term)
 
 
 def zoom_pane(term: str, pane: str | None, unzoom: str | None = None) -> bool:

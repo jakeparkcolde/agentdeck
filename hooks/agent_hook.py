@@ -52,7 +52,8 @@ _WIN_PASS = {"bash.exe", "sh.exe", "dash.exe", "env.exe", "cmd.exe", "powershell
              # Codex 앱은 업데이트 때 notify 맨 앞에 Computer Use 를 넣고 우리 훅을 그 자식(--previous-notify)으로 돌린다.
              # 이건 곧 끝나는 중계라서 에이전트로 적으면 대시보드가 끝난 세션으로 보고 지운다 → 건너뛰고 codex.exe 를 적는다
              "codex-computer-use.exe"}
-_WIN_APPS = {"windowsterminal.exe": "terminal", "code.exe": "code", "code - insiders.exe": "code",
+_WIN_APPS = {"herdr-core.exe": "herdr", "herdr-app.exe": "herdr",
+             "windowsterminal.exe": "terminal", "code.exe": "code", "code - insiders.exe": "code",
              "cursor.exe": "cursor", "windsurf.exe": "windsurf", "wezterm-gui.exe": "wezterm",
              "alacritty.exe": "alacritty", "idea64.exe": "idea", "pycharm64.exe": "pycharm"}
 # 목록에 없는 앱은 '보이는 창을 가진 첫 조상' 으로 찾는다. 이 시스템 프로세스에 닿으면 멈춘다
@@ -255,8 +256,10 @@ def _base_windows(agent: str, session: str, cwd: str) -> dict:
         app = "cursor" if "cursor" in os.environ.get("VSCODE_GIT_ASKPASS_NODE", "").lower() else "code"
     # Herdr: 에이전트는 herdr-core 가 돌려서 계보에 창이 없다. Herdr 가 넣어 주는 터미널 주소로 찾는다
     herdr_terminal = os.environ.get("HC_TERMINAL_ID", "")
-    if herdr_terminal:
-        app = "herdr"
+    if app and app != "herdr":
+        herdr_terminal = ""
+    elif herdr_terminal:
+        app = "herdr"  # GUI 는 별도 프로세스. 터미널 주소로 정확한 에이전트를 찾는다
     rex_block = os.environ.get("REX_BLOCK", "")
     if rex_block:
         app = "rex"  # GUI 는 별도 프로세스. 대시보드가 Rex API 로 정확한 client/window 를 채운다
@@ -305,14 +308,19 @@ def _ai_title(transcript: str) -> str:
 
 def _codex_title(thread_id: str) -> str:
     """Codex 대화 제목: ~/.codex/session_index.jsonl 의 thread_name (Windows Terminal 탭 이름은 '제목 | 프로젝트')."""
+    if not thread_id:
+        return ""
     path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "session_index.jsonl")
     try:
         with open(path, encoding="utf-8") as fp:
             lines = fp.readlines()
         for line in reversed(lines):  # 같은 대화가 여러 번 기록되면 마지막이 최신
             if thread_id in line:
-                d = json.loads(line)
-                if d.get("id") == thread_id:
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(d, dict) and d.get("id") == thread_id:
                     return str(d.get("thread_name") or "")
     except Exception:
         pass

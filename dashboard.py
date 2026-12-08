@@ -13,7 +13,7 @@ import math
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from clock import render_clock, render_market, render_message, render_timer, render_worktree_summary
@@ -263,6 +263,7 @@ class Dashboard:
         self.brightness_idx = 2
         self.llms: list[LLM] = []
         self.studio = StudioState(False, [])
+        self._studio_poll: Future | None = None
         self.pressed_at: dict[int, float] = {}
         self.fetch_now = threading.Event()
         self.stop = threading.Event()
@@ -271,6 +272,7 @@ class Dashboard:
         self.blink_on = False
         self.machines: list[MachineStat] = []
         self.machines_at = 0.0
+        self._studio_lock = threading.RLock()
         self.raw_studio = StudioState(False, [])  # Herdr 원본 상태
         self.acked: set[tuple[str, str]] = set()  # 눌러서 확인한 알림 (터미널, 상태)
         self.seen_busy = False  # ack_seen 이 도는 중 (겹쳐 돌지 않게)
@@ -972,8 +974,9 @@ class Dashboard:
             panes, _ = tower_split(tower)
             if idx < len(panes):
                 m = panes[idx]
-                self.acked |= {(m.term, "attention"), (m.term, "done")}
-                self.set_studio(self.raw_studio)
+                with self._studio_lock:
+                    self.acked |= alert_keys_for_terms(self.raw_studio, [m.term])
+                    self.set_studio(self.raw_studio)
                 self.render()
                 # 처음 누름: 이동 + 확대 / 같은 pane 다시 누름: 원래 배치로
                 if self.zoomed_pane and self.zoomed_pane == m.pane:
@@ -998,32 +1001,39 @@ class Dashboard:
         self.last_focus = (ws.name, step, time.time())
         self.row_lock_until = time.time() + REPEAT_WINDOW  # 반복 누름 동안 칸 위치 고정
         # 원본 상태 기준으로 이 스페이스 알림을 확인 처리 → 깜빡임 즉시 끄기
-        raw = next((w for w in self.raw_studio.workspaces if w.name == ws.name), ws)
-        self.acked |= alert_keys(raw)
-        self.set_studio(self.raw_studio)
+        with self._studio_lock:
+            raw = next((w for w in self.raw_studio.workspaces if w.name == ws.name), ws)
+            self.acked |= alert_keys(raw)
+            self.set_studio(self.raw_studio)
         self.render()
         self.pool.submit(focus, raw, step)
 
     def set_studio(self, raw: StudioState) -> None:
         """원본 상태 저장 + 이미 사라진 알림의 확인 기록 정리 + 확인한 알림 제외한 화면용 상태."""
-        self.raw_studio = raw
-        current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
-        self.acked &= current
-        self.studio = apply_ack(raw, self.acked)
+        with self._studio_lock:
+            self.raw_studio = raw
+            current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
+            self.acked &= current
+            self.studio = apply_ack(raw, self.acked)
 
     def ack_seen(self) -> None:
         """(백그라운드) 깜빡이는 세션의 탭을 맨 앞에서 보고 있으면 덱에서 누른 것처럼 확인 처리한다."""
         try:
+            with self._studio_lock:
+                raw = self.raw_studio
             terms = hook_agents.seen_terms()
-            raw = self.raw_studio
-            current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
-            new = alert_keys_for_terms(raw, terms) & current - self.acked
-            if new:
+            with self._studio_lock:
+                if self.raw_studio is not raw:
+                    return
+                new = alert_keys_for_terms(raw, terms) - self.acked
+                if not new:
+                    return
                 self.acked |= new
-                self.set_studio(self.raw_studio)
-                self.render()
+                self.set_studio(raw)
+            self.render()
         finally:
-            self.seen_busy = False
+            with self._studio_lock:
+                self.seen_busy = False
 
     # ---- 화면 ----
     def clock_status(self) -> list[tuple[str, str]]:
@@ -1163,6 +1173,20 @@ class Dashboard:
             except Exception as e:
                 print(f"{datetime.now():%H:%M:%S} render error: {e}", flush=True)
 
+    def poll_studio(self, start: bool) -> bool:
+        """Consume a finished poll on the UI thread. At most one collector runs at a time."""
+        changed = False
+        future = self._studio_poll
+        if future is not None and future.done():
+            self._studio_poll = None
+            if not future.cancelled() and future.exception() is None:
+                state = future.result()
+                changed = signature(state) != signature(self.raw_studio)
+                self.set_studio(state)
+        if start and self._studio_poll is None:
+            self._studio_poll = self.pool.submit(studio_state)
+        return changed
+
     def fetch(self) -> None:
         try:
             if time.time() - self.machines_at >= MACHINE_POLL_SEC or self.page == 4:
@@ -1187,10 +1211,10 @@ class Dashboard:
                 self.pool.submit(self.refresh_device)
             elif time.time() - self.mole_at >= MACHINE_POLL_SEC:
                 self.pool.submit(self.refresh_mole)
-            f_studio = self.pool.submit(studio_state)
+            self.poll_studio(start=True)
             f_meta = self.pool.submit(tower_meta)  # 60초 캐시
             self.llms = collect_llms(self.pool)
-            self.set_studio(f_studio.result())
+            self.poll_studio(start=False)
             self.tower_meta = f_meta.result()
         except Exception as e:  # 수집 실패해도 데몬은 계속
             print(f"{datetime.now():%H:%M:%S} fetch error: {e}", flush=True)
@@ -1209,19 +1233,15 @@ class Dashboard:
             for sec in range(REFRESH_SEC):
                 if self.fetch_now.wait(1) or self.stop.is_set() or self.deck.disconnected.is_set():
                     break
-                dirty = False
-                if sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1:
-                    new = studio_state()
-                    if signature(new) != signature(self.raw_studio):
-                        self.set_studio(new)
-                        dirty = True
+                dirty = self.poll_studio(start=sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1)
                 if self.reset_pick and time.time() - self.reset_pick_at > RESET_PICK_SEC:  # 리셋 칸: 다시 '다음 리셋'으로
                     self.reset_pick, dirty = 0, dirty or self.page == 1
                 # 깜빡이는 칸이 있을 때만: 그 세션 탭을 보고 있으면 확인 처리 (백그라운드, 화면 갱신을 막지 않게)
-                if SEEN_ACK and sec % SEEN_POLL_SEC == 0 and not self.seen_busy \
-                        and (self.studio.attention or self.studio.done):
-                    self.seen_busy = True
-                    self.pool.submit(self.ack_seen)
+                if SEEN_ACK and sec % SEEN_POLL_SEC == 0:
+                    with self._studio_lock:
+                        if not self.seen_busy and (self.studio.attention or self.studio.done):
+                            self.seen_busy = True
+                            self.pool.submit(self.ack_seen)
                 if self.pomo.check_finished():  # 타이머 끝: 알림 + 5페이지로
                     notify_done(self.pomo.duration / 60)
                     self.page, dirty = 5, True

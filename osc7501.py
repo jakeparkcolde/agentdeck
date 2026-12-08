@@ -22,20 +22,20 @@ APP_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,32}$")
 def timestamp(value: object) -> float:
     try:
         return datetime.fromisoformat(str(value)).timestamp()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return 0.0
 
 
 def _text(value: object, limit: int = 1024) -> str:
     # OSC text is untrusted terminal input.  Rex already validates control
     # characters; bounding it here also protects other future providers.
-    raw = str(value or "").encode("utf-8")[:limit]
+    raw = str(value or "").encode("utf-8", "replace")[:limit]
     return raw.decode("utf-8", "ignore")
 
 
 def _app(value: object) -> str:
     value = str(value or "").strip()
-    return value.lower() if len(value.encode("utf-8")) <= 32 and APP_RE.fullmatch(value) else ""
+    return value.lower() if APP_RE.fullmatch(value) else ""
 
 
 def _record_id(value: object) -> str:
@@ -43,7 +43,7 @@ def _record_id(value: object) -> str:
     if not value:
         return ""
     parts = value.split("/")
-    if len(value.encode("utf-8")) > 128 or len(parts) > 8:
+    if len(value) > 128 or len(parts) > 8:
         return ""
     return value if all(APP_RE.fullmatch(part) for part in parts) else ""
 
@@ -104,12 +104,12 @@ def aggregate(records: list[dict]) -> list[ProgramStatus]:
         owner = raw.get("owner") if isinstance(raw.get("owner"), dict) else {}
         try:
             owner_pid = max(0, int(owner.get("pid") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             owner_pid = 0
         progress = raw.get("progress")
         try:
             progress = int(progress) if progress is not None and 0 <= int(progress) <= 100 else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             progress = None
         if state not in ("working", "blocked"):
             progress = None

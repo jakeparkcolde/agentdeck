@@ -134,6 +134,9 @@ class SeenTest(unittest.TestCase):
             "local:done": {"platform": "win32", "status": "done", "herdr_terminal": "t2", "_ssh": None, "title": "같은 제목"},
             "local:ask": {"platform": "win32", "status": "blocked", "herdr_terminal": "t3", "_ssh": None},
             "local:wt": {"platform": "win32", "status": "done", "title": "같은 제목", "_ssh": None},
+            "local:editor": {"platform": "win32", "status": "done", "title": "같은 제목",
+                             "app": "cursor", "herdr_terminal": "t2", "_ssh": None},
+            "local:relay": {"platform": "win32", "status": "done", "herdr_terminal": "windows/t2", "_ssh": None},
             "studio:x": {"platform": "win32", "status": "done", "herdr_terminal": "t2", "_ssh": "studio"},
         }
         seen = {"t2": True, "t3": False}
@@ -271,15 +274,13 @@ class HerdrAppTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             self.assertEqual(Path(pc.herdr_app()), exe)
 
-    def test_raise_herdr(self):
-        if pc.IS_WINDOWS:
-            with mock.patch.object(pc, "open_app", return_value=True) as op:
-                self.assertTrue(pc.raise_herdr())
-            op.assert_called_once_with(pc.herdr_app(), "herdr-app.exe")  # 켜져 있으면 그 창, 없으면 실행
-        else:
-            with mock.patch.object(pc.subprocess, "run") as run:
-                self.assertTrue(pc.raise_herdr())
-            run.assert_called_once_with(["open", "-a", "Herdr"], timeout=10)  # macOS 는 원래와 같다
+    def test_unavailable_windows_app_is_not_launched(self):
+        with mock.patch.object(pc, "IS_WINDOWS", True), \
+                mock.patch.object(pc, "find_app_window", return_value=0), \
+                mock.patch.object(pc, "herdr_app", return_value=""), \
+                mock.patch.object(pc, "open_target") as launch:
+            self.assertFalse(pc.raise_herdr())
+        launch.assert_not_called()
 
 
 if __name__ == "__main__":
