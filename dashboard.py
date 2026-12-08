@@ -113,9 +113,14 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
     claude = LLM("CLAUDE", "#d97757",
                  five=lim(cu.five_hour.used_percent, cu.five_hour.resets_at, W5),
                  week=lim(cu.seven_day.used_percent, cu.seven_day.resets_at, WEEK))
-    codex = LLM("CODEX", "#10a37f", week=lim(xu.primary.used_percent, xu.primary.resets_at, WEEK))
-    if xu.secondary.used_percent is not None:
-        codex.five = lim(xu.secondary.used_percent, xu.secondary.resets_at, W5)
+    codex = LLM("CODEX", "#10a37f")
+    # primary/secondary are positions, not fixed time windows.
+    for window, minutes in ((xu.primary, xu.primary_window_min),
+                            (xu.secondary, xu.secondary_window_min)):
+        if minutes == 300:
+            codex.five = lim(window.used_percent, window.resets_at, W5)
+        elif minutes == 10080:
+            codex.week = lim(window.used_percent, window.resets_at, WEEK)
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
         out.append(codex)
@@ -140,7 +145,7 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         rows = [("5H", five.remaining if five else None),
                 (_agy_label(week.group), week.remaining), (other_label, other.remaining)]
         agy.bars = [(label, remaining, color_for(remaining), pct(remaining)) for label, remaining in rows]
-        agy.week_note = f"{other_label} {pct(other.remaining)}"
+        agy.week_note = f"{other_label} {pct(1 - other.remaining)}"  # 화면은 사용량 기준
 
     if five:
         agy.five = Limit(five.remaining, five.reset, W5)
