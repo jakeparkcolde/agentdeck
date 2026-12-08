@@ -121,6 +121,7 @@ class HerdrSessionsTest(unittest.TestCase):
 
         pids = pids or {}
         with mock.patch.object(hook_agents, "HERDR_SESSIONS", enabled), \
+                mock.patch.object(hook_agents.osc_providers, "scan", return_value=[]), \
                 mock.patch.object(hook_agents, "_scan", return_value=[dict(d, _ssh=None) for d in hook_items]), \
                 mock.patch.object(hook_agents, "_project_name", side_effect=lambda cwd, fallback: fallback), \
                 mock.patch.dict(hook_agents._herdr_pids, {}, clear=True), \

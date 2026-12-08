@@ -19,13 +19,14 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 
 import platform_compat
+from agent_status import AGENT_CODES
 from config import AGENT_SOURCE, HOOK_HOSTS, STUDIO_ENABLED, STUDIO_HOST, TOWER_MAIN_TAB as _TAB, TOWER_SPACE as _SPACE
 
 HOST = STUDIO_HOST  # Herdr 에이전트가 도는 컴퓨터 (config.json studio.host)
 HERDR_APP = platform_compat.herdr_app()
 HC = platform_compat.herdr_core()
 REMOTE_CMD = "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; herdr-core ls --json"
-AGENTS = {"claude-code": "C", "codex": "X", "antigravity": "A"}
+AGENTS = AGENT_CODES
 ATTENTION = {"blocked", "error"}
 TOWER_SPACE = _SPACE  # 총괄(리드) 에이전트들이 모인 스페이스 이름
 TOWER_MAIN_TAB = _TAB  # 그 스페이스에서 리드 pane 들이 있는 탭 이름
@@ -42,6 +43,7 @@ class Member:
     top: bool
     subs: list[str] = field(default_factory=list)  # Herdr 창이 알려준 하위 에이전트 id
     pane: str | None = None  # Herdr 창의 pane id (확대용)
+    alert_token: str = ""  # 같은 터미널·상태에서 생긴 새 알림을 구별하는 공급자 버전
 
 
 @dataclass
@@ -60,6 +62,7 @@ class Workspace:
     term_tab: dict[str, str] = field(default_factory=dict)  # 터미널 -> 탭 id
     tab_names: dict[str, str] = field(default_factory=dict)  # 탭 id -> 이름
     members: list[Member] = field(default_factory=list)
+    alert_tokens: dict[str, str] = field(default_factory=dict)  # terminal -> opaque provider version
 
     def state_of(self, term: str) -> str:
         """확인(ack) 반영된 표시 상태: attention / done / working / idle."""
@@ -80,11 +83,13 @@ class Workspace:
         return (self.attention_terms or self.done_terms or self.working_terms or [None])[0]
 
     def add(self, term: str, app: str | None, status: str | None, top: bool = True,
-            subs: list[str] | None = None, pane: str | None = None) -> None:
+            subs: list[str] | None = None, pane: str | None = None, alert_token: str = "") -> None:
         kind = AGENTS.get(app or "")
         if not kind:
             return  # 셸·보조 프로세스 제외
-        self.members.append(Member(term, self.term_tab.get(term), app, status, top, list(subs or []), pane))
+        self.members.append(Member(term, self.term_tab.get(term), app, status, top, list(subs or []), pane, alert_token))
+        if alert_token:
+            self.alert_tokens[term] = alert_token
         self.agents[kind] = self.agents.get(kind, 0) + 1
         if not top:  # 하위 작업자: 알림 없이 작업 중 여부만
             if status == "working":
@@ -183,7 +188,22 @@ def studio_state() -> StudioState:
 
 def alert_keys(ws: Workspace) -> set[tuple[str, str]]:
     """이 스페이스의 현재 알림들 (터미널, 상태)."""
-    return {(t, "attention") for t in ws.attention_terms} | {(t, "done") for t in ws.done_terms}
+    return {_alert_key(ws, t, "attention") for t in ws.attention_terms} | \
+        {_alert_key(ws, t, "done") for t in ws.done_terms}
+
+
+def _alert_key(ws: Workspace, term: str, state: str) -> tuple[str, str]:
+    return (ws.alert_tokens.get(term) or term, state)
+
+
+def alert_keys_for_terms(state: StudioState, terms: list[str]) -> set[tuple[str, str]]:
+    """Current alert identities for terminal ids a person is already viewing."""
+    wanted = set(terms)
+    out: set[tuple[str, str]] = set()
+    for ws in state.workspaces:
+        out |= {_alert_key(ws, t, "attention") for t in ws.attention_terms if t in wanted}
+        out |= {_alert_key(ws, t, "done") for t in ws.done_terms if t in wanted}
+    return out
 
 
 def apply_ack(state: StudioState, acked: set[tuple[str, str]]) -> StudioState:
@@ -193,8 +213,8 @@ def apply_ack(state: StudioState, acked: set[tuple[str, str]]) -> StudioState:
     """
     out = []
     for w in state.workspaces:
-        att = [t for t in w.attention_terms if (t, "attention") not in acked]
-        done = [t for t in w.done_terms if (t, "done") not in acked]
+        att = [t for t in w.attention_terms if _alert_key(w, t, "attention") not in acked]
+        done = [t for t in w.done_terms if _alert_key(w, t, "done") not in acked]
         moved = (w.attention - len(att)) + (w.done - len(done))
         out.append(replace(w, attention=len(att), attention_terms=att, done=len(done), done_terms=done,
                            idle=w.idle + moved))
@@ -215,7 +235,7 @@ def tower_split(ws: Workspace) -> tuple[list[Member], Workspace]:
         if m.tab == main:
             continue
         rest.term_tab[m.term] = m.tab
-        rest.add(m.term, m.app, m.status, m.top, m.subs, m.pane)
+        rest.add(m.term, m.app, m.status, m.top, m.subs, m.pane, m.alert_token)
     # 원본(ws)에서 확인 처리된 알림은 여기서도 제외
     rest.attention_terms = [t for t in rest.attention_terms if t in ws.attention_terms]
     rest.done_terms = [t for t in rest.done_terms if t in ws.done_terms]
@@ -349,7 +369,7 @@ def unzoom_pane(pane: str) -> bool:
 
 
 def tab_cycle(ws: Workspace) -> list[str]:
-    """반복 누름 순서: 우선 대상(결정 필요 > 작업 중)이 있는 탭부터, 이후 창의 탭 순서대로."""
+    """반복 누름 순서: 우선 대상(결정 필요 > 완료 > 작업 중)이 있는 탭부터, 이후 창의 탭 순서대로."""
     first = ws.term_tab.get(ws.focus_target or "")
     if first in ws.tabs:
         i = ws.tabs.index(first)
@@ -360,7 +380,7 @@ def tab_cycle(ws: Workspace) -> list[str]:
 def focus(ws: Workspace, step: int = 0) -> bool:
     """Herdr 창을 앞으로 가져오고 해당 스페이스를 보여준다.
 
-    step 0: 우선 대상 에이전트(결정 필요 > 작업 중), 없으면 스페이스
+    step 0: 우선 대상 에이전트(결정 필요 > 완료 > 작업 중), 없으면 스페이스
     step n: 같은 칸을 n 번 더 누름 → 스페이스의 탭을 순서대로 순환
     """
     if AGENT_SOURCE == "hooks":

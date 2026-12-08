@@ -219,6 +219,8 @@ agy runs the official read-only CLI command over SSH. The remote computer needs 
 #### A. Hooks (`"hooks"`, recommended)
 Works **wherever the agent runs**: VS Code, Cursor, iTerm, Ghostty, Terminal…
 
+**In Rex, AgentDeck reads the OSC 7501 standard directly instead of relying on its hooks.** It consumes the `idle / working / blocked / done / error` records kept by the Rex server, so Claude Code and Codex sessions inside Rex appear without an AgentDeck hook. Pressing a tile selects the exact Rex session, tab and pane. Set `"osc7501": false` to disable standard status providers.
+
 ```bash
 python3 scripts/install-hooks.py           # Claude Code
 python3 scripts/install-hooks.py --codex   # plus Codex (your existing notify is kept)
@@ -232,6 +234,7 @@ Sessions **started after installing** show up. Pressing a tile does this:
 | VS Code, Cursor | Brings that project window forward |
 | Herdr | Windows reconciles local Herdr addresses against live state. macOS focuses the app and terminal address recorded by the hook. |
 | Ghostty and other apps | Brings the app forward |
+| Rex | Jumps to the exact session, tab and pane |
 | Another Mac | Display only |
 
 To see agents on other Macs, run `install-hooks.py` there too and add their SSH hosts to `hooks.hosts`.
@@ -410,6 +413,7 @@ Everything lives in `config.json`. **Anything you leave out is turned off.** Res
   "aquarium_fish": 14,          // number of fish in the aquarium
   "agent_source": "hooks",      // agent view: "hooks" or "herdr"
   "herdr_sessions": true,       // include local live Herdr sessions in Windows hooks mode
+  "osc7501": true,               // standard terminal status (current provider: Rex)
   "hooks": {
     "hosts": [null, "studio"]   // where to read hook state (null = this Mac)
   },
@@ -444,6 +448,7 @@ Everything lives in `config.json`. **Anything you leave out is turned off.** Res
 | Plugged straight into the computer, the D200 only shows its default keys | Sometimes the device shows up only as a different USB device (`18d1:d002`). With `brew install libusb` the dashboard resets it automatically. Without it, replug or connect through a USB hub |
 | Pressing keys types text | The dashboard isn't running, so the device is in its default keyboard mode. Check `dashboard.log` |
 | No agents show up (hooks) | Only sessions **started after installing** appear. Check that files appear in `~/.cache/d200/agents` |
+| Rex agents don't appear | Check that `rex ls` reaches the server and the program emits OSC 7501. Update Rex if `rex api describe com.superlogical.terminal.program_status` is unavailable. On macOS, AgentDeck automatically checks `REX_BIN_DIR`, PATH, and the CLI inside `/Applications/Rex.app` |
 | Another Mac shows "OFF" | Make sure `ssh host echo ok` works without a password |
 | Emptying Trash on this Mac asks for permission | Allow "control Finder" once |
 | Claude quota shows "-" | Check the status-line wrapper and use Claude Code once |

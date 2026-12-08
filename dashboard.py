@@ -12,7 +12,7 @@ from pathlib import Path
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from clock import render_clock, render_market, render_message, render_timer, render_worktree_summary
@@ -46,8 +46,8 @@ from pomodoro import PRESETS, Pomodoro, notify_done
 from remote_agy import HOST as AGY_HOST
 from remote_agy import agy_quota
 import remote_agy
-from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, apply_ack, focus,
-                          studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
+from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, alert_keys_for_terms, apply_ack,
+                          focus, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
 from usage import claude_usage, codex_live, codex_usage
 
 REFRESH_SEC = 30
@@ -82,7 +82,12 @@ SEEN_POLL_SEC = 2
 
 def signature(s: StudioState) -> tuple:
     """화면에 영향을 주는 스튜디오 상태 요약 (바뀌었을 때만 다시 그리기)."""
-    return (s.online, tuple((w.name, w.working, w.attention, w.done, w.idle) for w in s.workspaces))
+    return (s.online, tuple((
+        w.name, w.working, w.attention, w.done, w.idle,
+        tuple(w.attention_terms), tuple(w.done_terms), tuple(w.working_terms),
+        tuple(sorted(w.agents.items())), tuple(sorted(w.alert_tokens.items())),
+        tuple((m.term, m.app, m.status, m.top, m.alert_token, m.tab, m.pane) for m in w.members),
+    ) for w in s.workspaces))
 
 
 def _agy_label(name: str) -> str:
@@ -170,6 +175,7 @@ class Dashboard:
         self.brightness_idx = 2
         self.llms: list[LLM] = []
         self.studio = StudioState(False, [])
+        self._studio_poll: Future | None = None
         self.pressed_at: dict[int, float] = {}
         self.fetch_now = threading.Event()
         self.stop = threading.Event()
@@ -823,7 +829,7 @@ class Dashboard:
             if idx < len(panes):
                 m = panes[idx]
                 with self._studio_lock:
-                    self.acked |= {(m.term, "attention"), (m.term, "done")}
+                    self.acked |= alert_keys_for_terms(self.raw_studio, [m.term])
                     self.set_studio(self.raw_studio)
                 self.render()
                 # 처음 누름: 이동 + 확대 / 같은 pane 다시 누름: 원래 배치로
@@ -873,8 +879,7 @@ class Dashboard:
             with self._studio_lock:
                 if self.raw_studio is not raw:
                     return
-                current = set().union(*(alert_keys(w) for w in raw.workspaces))
-                new = ({(t, k) for t in terms for k in ("attention", "done")} & current) - self.acked
+                new = alert_keys_for_terms(raw, terms) - self.acked
                 if not new:
                     return
                 self.acked |= new
@@ -1020,6 +1025,20 @@ class Dashboard:
             except Exception as e:
                 print(f"{datetime.now():%H:%M:%S} render error: {e}", flush=True)
 
+    def poll_studio(self, start: bool) -> bool:
+        """Consume a finished poll on the UI thread. At most one collector runs at a time."""
+        changed = False
+        future = self._studio_poll
+        if future is not None and future.done():
+            self._studio_poll = None
+            if not future.cancelled() and future.exception() is None:
+                state = future.result()
+                changed = signature(state) != signature(self.raw_studio)
+                self.set_studio(state)
+        if start and self._studio_poll is None:
+            self._studio_poll = self.pool.submit(studio_state)
+        return changed
+
     def fetch(self) -> None:
         try:
             if time.time() - self.machines_at >= MACHINE_POLL_SEC or self.page == 4:
@@ -1044,10 +1063,10 @@ class Dashboard:
                 self.pool.submit(self.refresh_device)
             elif time.time() - self.mole_at >= MACHINE_POLL_SEC:
                 self.pool.submit(self.refresh_mole)
-            f_studio = self.pool.submit(studio_state)
+            self.poll_studio(start=True)
             f_meta = self.pool.submit(tower_meta)  # 60초 캐시
             self.llms = collect_llms(self.pool)
-            self.set_studio(f_studio.result())
+            self.poll_studio(start=False)
             self.tower_meta = f_meta.result()
         except Exception as e:  # 수집 실패해도 데몬은 계속
             print(f"{datetime.now():%H:%M:%S} fetch error: {e}", flush=True)
@@ -1066,12 +1085,7 @@ class Dashboard:
             for sec in range(REFRESH_SEC):
                 if self.fetch_now.wait(1) or self.stop.is_set() or self.deck.disconnected.is_set():
                     break
-                dirty = False
-                if sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1:
-                    new = studio_state()
-                    if signature(new) != signature(self.raw_studio):
-                        self.set_studio(new)
-                        dirty = True
+                dirty = self.poll_studio(start=sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1)
                 # 깜빡이는 칸이 있을 때만: 그 세션 탭을 보고 있으면 확인 처리 (백그라운드, 화면 갱신을 막지 않게)
                 if SEEN_ACK and sec % SEEN_POLL_SEC == 0:
                     with self._studio_lock:
