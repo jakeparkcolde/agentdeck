@@ -96,6 +96,19 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(agy.agy_quota())
         run.assert_not_called()
 
+    @patch.object(agy, "HOST", "local")
+    @patch.object(agy, "_from_collector")
+    @patch.object(agy.subprocess, "run")
+    def test_local_transport_and_payload(self, run, collector):
+        run.return_value = subprocess.CompletedProcess([], 0, json.dumps(FIXTURE))
+        self.assertEqual(len(agy.agy_quota()), 3)
+        collector.assert_not_called()
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], [agy.sys.executable, "-"])
+        self.assertEqual(kwargs["input"], agy.REMOTE)
+        self.assertFalse(agy.via_collector)
+        self.assertNotIn("ssh", agy.login_command())
+
     @patch.object(agy, "HOST", "synthetic-host")
     @patch.object(agy.subprocess, "run")
     def test_transport_and_payload(self, run):
