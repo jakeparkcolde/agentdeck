@@ -546,9 +546,11 @@ class D200:
         self.connected.set()
         return True
 
-    def _drop(self) -> None:
-        """끊긴 장치를 닫는다 (읽기 스레드에서만 부른다)."""
+    def _drop(self, expected=None) -> bool:
+        """현재 장치를 닫는다. expected 가 주어졌는데 이미 다른 핸들이면 건드리지 않는다."""
         with self._lock:
+            if expected is not None and self.dev is not expected:
+                return False
             dev, self.dev = self.dev, None
         self.connected.clear()
         if dev is not None:
@@ -556,6 +558,7 @@ class D200:
                 dev.close()
             except (OSError, ValueError):
                 pass
+        return dev is not None
 
     def _restore_after_reconnect(self) -> None:
         """다시 연 장치에 밝기 · 작은 창 모드 · 마지막 화면을 다시 보낸다."""
@@ -570,20 +573,52 @@ class D200:
             threading.Thread(target=self.on_connect, daemon=True).start()  # 읽기를 막지 않게
 
     # ---- 송신 ----
-    def _write(self, packets: list[bytes], remember: bool = False) -> None:
+    @staticmethod
+    def _write_error(dev) -> OSError:
+        """hidapi 는 쓰기 타임아웃을 예외 대신 -1 로 돌려줄 수 있다."""
+        try:
+            detail = dev.error()
+        except (AttributeError, OSError, ValueError):
+            detail = ""
+        return OSError(f"HID write failed: {detail}" if detail else "HID write failed")
+
+    def _write(self, packets: list[bytes] | None, remember: bool = False) -> None:
+        failed = None
+        dev = None
         with self._lock:
+            if packets is None:
+                packets = self._last_buttons
             if remember:
                 self._last_buttons = packets
-            if self.dev is None:  # 끊겨 있음: 다시 연결되면 마지막 화면을 보낸다
+            if not packets or self.dev is None:  # 끊겨 있음: 다시 연결되면 마지막 화면을 보낸다
                 return
+            dev = self.dev
             try:
                 for p in packets:
-                    self.dev.write(b"\x00" + p)  # report ID 0 (번호 없는 리포트)
+                    written = dev.write(b"\x00" + p)  # report ID 0 (번호 없는 리포트)
+                    if written < 0:  # cython-hidapi 는 Windows 쓰기 타임아웃 때 예외를 던지지 않고 -1 을 반환한다
+                        raise self._write_error(dev)
+            except (OSError, ValueError) as e:
+                failed = e
+                if self.dev is dev:
+                    self.dev = None
+                    self.connected.clear()
+            else:
+                self._last_write = time.monotonic()
+                return
+
+        # hid_close 가 Windows 의 대기 중인 I/O 를 취소하게 잠금 밖에서 닫는다.
+        # 읽기 스레드는 self.dev 가 이미 바뀐 것을 보고 같은 핸들을 다시 끊지 않는다.
+        if dev is not None:
+            try:
+                dev.close()
             except (OSError, ValueError):
-                if not self.reconnect:
-                    raise
-                return  # 끊김은 _read_loop 가 알아채고 다시 연다
-            self._last_write = time.monotonic()
+                pass
+        if not self.reconnect:
+            raise failed
+        _log(t("장치 쓰기에 실패했어요. 다시 연결합니다", "device write failed; reconnecting"))
+        if self.on_disconnect:
+            self.on_disconnect()
 
     def send(self, cmd: int, data: bytes) -> None:
         self._write([_frame(cmd, len(data), data)])
@@ -618,18 +653,8 @@ class D200:
         self._write(packets, remember=not partial)
 
     def _resend_buttons(self) -> None:
-        # 기억한 패킷을 꺼내는 것과 보내는 것을 한 잠금 안에서 해서, 그 사이 새 화면이 나가도 옛 화면으로 덮지 않는다
-        with self._lock:
-            if not self._last_buttons or self.dev is None:
-                return
-            try:
-                for p in self._last_buttons:
-                    self.dev.write(b"\x00" + p)
-            except (OSError, ValueError):
-                if not self.reconnect:
-                    raise
-                return
-            self._last_write = time.monotonic()
+        # None 은 _write 가 잠금을 잡은 뒤 마지막 화면을 고르게 한다. 그 사이 새 화면이 나가도 옛 화면으로 덮지 않는다.
+        self._write(None)
 
     # ---- 수신 ----
     def _parse(self, r: bytes) -> None:
@@ -689,7 +714,8 @@ class D200:
             try:
                 r = dev.read(PACKET, 100)
             except (OSError, ValueError):
-                self._drop()
+                if not self._drop(expected=dev):
+                    continue  # 쓰기 실패 쪽에서 이미 이 핸들을 닫았다
                 if not self.reconnect:
                     # 끊김 표시 후 종료 (상위에서 프로세스를 끝내면 launchd 가 재시작)
                     self.disconnected.set()
