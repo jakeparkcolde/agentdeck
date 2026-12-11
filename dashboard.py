@@ -46,8 +46,9 @@ from pomodoro import PRESETS, Pomodoro, notify_done
 from remote_agy import HOST as AGY_HOST
 from remote_agy import agy_quota
 import remote_agy
-from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, alert_keys_for_terms, apply_ack,
-                          focus, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
+from remote_herdr import (AlertKey, TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_key, alert_keys,
+                          alert_keys_for_terms, apply_ack, focus, focus_term, studio_state, tower_meta, tower_split,
+                          unzoom_pane, zoom_pane)
 from usage import claude_usage, codex_live, codex_usage
 
 REFRESH_SEC = 30
@@ -186,7 +187,12 @@ class Dashboard:
         self.machines_at = 0.0
         self._studio_lock = threading.RLock()
         self.raw_studio = StudioState(False, [])  # Herdr 원본 상태
-        self.acked: set[tuple[str, str]] = set()  # 눌러서 확인한 알림 (터미널, 상태)
+        self.acked: set[AlertKey] = set()  # 눌러서 확인한 알림 (터미널, 공급자 버전, 상태)
+        self._current_alerts: set[AlertKey] = set()
+        self._alert_order: dict[AlertKey, int] = {}  # 처음 관측한 순서. 요약 버튼은 가장 최근 알림으로 간다
+        self._alert_seq = 0
+        self._summary_alert_target: tuple[Workspace, str, AlertKey] | None = None
+        self._studio_key_targets: dict[int, tuple[str, Workspace, str]] = {}  # kind, displayed workspace, terminal
         self.seen_busy = False  # ack_seen 이 도는 중 (겹쳐 돌지 않게)
         self.last_focus: tuple[str, int, float] = ("", 0, 0.0)  # (스페이스 이름, 누른 횟수, 시각)
         self.row_names: list[str] = []  # 3페이지 가운데 줄 스튜디오 순서
@@ -350,8 +356,10 @@ class Dashboard:
         elif self.page == 5 and (ev.index < 10 or ev.index >= 13):  # 넓은 타이머 칸(13·14)도 조작 가능
             self.on_pomodoro_press(ev.index, held)
         elif self.page == 1 and ev.index == 8 and (self.studio.attention or self.studio.done):  # 요약 스튜디오 칸: 알림 있는 곳으로
-            alerts = [w for w in self.studio.workspaces if w.attention] or [w for w in self.studio.workspaces if w.done]
-            self.focus_ws(alerts[0])
+            target = getattr(self, "_summary_alert_target", None) or self.newest_alert_target(self.studio)
+            if target:
+                ws, term, key = target
+                self.focus_ws(ws, explicit=(term, key))
         elif self.page == HOME_PAGE and ev.index < 10:  # 홈 바로가기
             items = self.home_items()
             if self.home_pick:  # 어항 고르기 화면: 1번 칸 = 물멍, 3번 칸 = 불멍, 그 밖 = 돌아가기
@@ -815,7 +823,73 @@ class Dashboard:
         self.row_names = [w.name for w in row]
         return row
 
+    @staticmethod
+    def _alert_entries(state: StudioState):
+        for w in state.workspaces:
+            for status, terms in (("attention", w.attention_terms), ("done", w.done_terms)):
+                for term in terms:
+                    yield w, term, alert_key(w, term, status)
+
+    def _observe_alerts(self, raw: StudioState) -> None:
+        """Track when an alert first appears independently of workspace count/order."""
+        entries = list(self._alert_entries(raw))
+        current = {key for _w, _term, key in entries}
+        previous = getattr(self, "_current_alerts", set())
+        order = getattr(self, "_alert_order", {})
+        seq = getattr(self, "_alert_seq", 0)
+        new = [(w.alert_updated.get(term, 0.0), i, key)
+               for i, (w, term, key) in enumerate(entries) if key not in previous]
+        for _updated, _i, key in sorted(new):
+            seq += 1
+            order[key] = seq
+        self._current_alerts = current
+        self._alert_order = {key: order[key] for key in current if key in order}
+        self._alert_seq = seq
+
+    def newest_alert_target(self, state: StudioState) -> tuple[Workspace, str, AlertKey] | None:
+        entries = list(self._alert_entries(state))
+        urgent = [entry for entry in entries if entry[2][2] == "attention"]
+        candidates = urgent or [entry for entry in entries if entry[2][2] == "done"]
+        if not candidates:
+            return None
+        order = getattr(self, "_alert_order", {})
+        return max(candidates, key=lambda x: (order.get(x[2], 0), x[0].alert_updated.get(x[1], 0.0)))
+
+    @staticmethod
+    def _studio_targets(studio: StudioState, row: list[Workspace]) -> dict[int, tuple[str, Workspace, str]]:
+        """Return the workspace represented by each physical key in this exact rendered frame."""
+        tower = next((w for w in studio.workspaces if w.name == TOWER_SPACE), None)
+        if not tower:
+            return {i: ("workspace", w, "") for i, w in enumerate(row[:10])}
+        panes, rest = tower_split(tower)
+        targets = {i: ("pane", tower, m.term) for i, m in enumerate(panes[:4])}
+        targets.update({5 + i: ("workspace", w, "") for i, w in enumerate(row[:5])})
+        targets[4] = ("workspace", rest, "")
+        return targets
+
+    def _ordered_terms(self, ws: Workspace) -> list[str]:
+        order = getattr(self, "_alert_order", {})
+
+        def alerts(terms: list[str], status: str) -> list[str]:
+            return sorted(terms, key=lambda term: (order.get(alert_key(ws, term, status), 0),
+                                                   ws.alert_updated.get(term, 0.0)), reverse=True)
+
+        terms = alerts(ws.attention_terms, "attention") + alerts(ws.done_terms, "done")
+        terms += sorted(ws.working_terms, key=lambda term: ws.alert_updated.get(term, 0.0), reverse=True)
+        terms += [m.term for m in ws.members if m.term not in terms]
+        return terms
+
     def on_studio_press(self, idx: int) -> None:
+        # Use the mapping that was published only after set_buttons succeeded.
+        # Re-sorting live state here can make a key visibly labelled A navigate to B.
+        shown = getattr(self, "_studio_key_targets", {}).get(idx)
+        if shown is not None:
+            kind, ws, term = shown
+            if kind == "pane":
+                self.focus_pane(ws, term)
+            else:
+                self.focus_ws(ws)
+            return
         tower = next((w for w in self.studio.workspaces if w.name == TOWER_SPACE), None)
         if not tower:  # 리드 스페이스 없음(훅 방식): 10칸 모두 프로젝트
             row = self.studio_row()
@@ -848,23 +922,72 @@ class Dashboard:
             if idx - 5 < len(row):
                 self.focus_ws(row[idx - 5])
 
-    def focus_ws(self, ws) -> None:
+    def focus_pane(self, tower: Workspace, term: str) -> None:
+        member = next((m for m in tower.members if m.term == term), None)
+        if not member:
+            return
+        previous = self.zoomed_pane
+        unzooming = bool(previous and previous == member.pane)
+        action = (lambda: unzoom_pane(member.pane)) if unzooming and member.pane else \
+            (lambda: zoom_pane(term, member.pane, previous))
+        keys = alert_keys_for_terms(StudioState(True, [tower], self.studio.source), [term])
+        future = self.pool.submit(action)
+
+        def finished(f):
+            try:
+                ok = bool(f.result())
+            except Exception:
+                return
+            if not ok:
+                print(f"{datetime.now():%H:%M:%S} pane focus failed: {term}", flush=True)
+                return
+            self.zoomed_pane = None if unzooming else member.pane
+            with self._studio_lock:
+                current = set().union(*(alert_keys(w) for w in self.raw_studio.workspaces)) \
+                    if self.raw_studio.workspaces else set()
+                self.acked |= keys & current
+                self.set_studio(self.raw_studio)
+            self.render()
+
+        future.add_done_callback(finished)
+
+    def focus_ws(self, ws: Workspace, explicit: tuple[str, AlertKey] | None = None) -> None:
         """처음 누르면 우선 대상으로, 같은 칸을 30초 안에 다시 누르면 다음 탭으로."""
         name, count, at = self.last_focus
-        step = count + 1 if name == ws.name and time.time() - at < REPEAT_WINDOW else 0
+        step = 0 if explicit else (count + 1 if name == ws.name and time.time() - at < REPEAT_WINDOW else 0)
         self.last_focus = (ws.name, step, time.time())
         self.row_lock_until = time.time() + REPEAT_WINDOW  # 반복 누름 동안 칸 위치 고정
-        # 원본 상태 기준으로 이 스페이스 알림을 확인 처리 → 깜빡임 즉시 끄기
-        with self._studio_lock:
-            raw = next((w for w in self.raw_studio.workspaces if w.name == ws.name), ws)
-            self.acked |= alert_keys(raw)
-            self.set_studio(self.raw_studio)
-        self.render()
-        self.pool.submit(focus, raw, step)
+        terms = self._ordered_terms(ws)
+        term = explicit[0] if explicit else (
+            terms[step % len(terms)] if terms and AGENT_SOURCE == "hooks" else
+            (ws.focus_target or "") if step == 0 else "")
+        keys = {explicit[1]} if explicit else (
+            alert_keys_for_terms(StudioState(True, [ws], self.studio.source), [term]) if term else set())
+        action = (lambda: focus_term(ws, term)) if term else (lambda: focus(ws, step))
+        future = self.pool.submit(action)
+
+        def finished(f):
+            try:
+                ok = bool(f.result())
+            except Exception:
+                return
+            if not ok:
+                print(f"{datetime.now():%H:%M:%S} focus failed: {ws.name} {term}", flush=True)
+                return  # 이동하지 못한 알림은 숨기지 않는다
+            with self._studio_lock:
+                current = set().union(*(alert_keys(w) for w in self.raw_studio.workspaces)) \
+                    if self.raw_studio.workspaces else set()
+                self.acked |= keys & current  # 실제로 이동한 세션 하나만 확인
+                self.set_studio(self.raw_studio)
+            print(f"{datetime.now():%H:%M:%S} focused: {ws.name} {term or f'step={step}'}", flush=True)
+            self.render()
+
+        future.add_done_callback(finished)
 
     def set_studio(self, raw: StudioState) -> None:
         """원본 상태 저장 + 이미 사라진 알림의 확인 기록 정리 + 확인한 알림 제외한 화면용 상태."""
         with self._studio_lock:
+            self._observe_alerts(raw)
             self.raw_studio = raw
             current = set().union(*(alert_keys(w) for w in raw.workspaces)) if raw.workspaces else set()
             self.acked &= current
@@ -946,6 +1069,9 @@ class Dashboard:
             return
         with self.render_lock:
             now = datetime.now(timezone.utc)
+            render_page = self.page
+            summary_target = None
+            studio_targets = None
             if self.page == AQUA_PAGE:
                 hint = f"짧게 눌러 {self.SCENES.get(self.scene_kind, self.SCENES['aqua'])[2]} · 길게 눌러 나가기" \
                     if time.time() - self.aqua_entered < 4 else None
@@ -965,10 +1091,13 @@ class Dashboard:
                 return
             if self.page == 1:
                 body = page_summary(self.llms, self.studio, now, self.blink_on)
+                summary_target = self.newest_alert_target(self.studio)
             elif self.page == 2:
                 body = page_grid(self.llms, now, [(n, c, d) for k, n, c in WEB_CREDITS if (d := web_credits.load(k))])
             elif self.page == 3:
-                body = page_studio(self.studio, self.blink_on, self.studio_row(), self.tower_meta)
+                row = self.studio_row()
+                body = page_studio(self.studio, self.blink_on, row, self.tower_meta)
+                studio_targets = self._studio_targets(self.studio, row)
             elif self.page == 4:
                 dry = {n: dryrun_info(h) for n, h in MOLE_HOSTS.items()}
                 body = page_machines(self.machines, now, self.mole, dry)
@@ -1021,6 +1150,13 @@ class Dashboard:
                 else:
                     navs = nav(self.page, PAGES, self.brightness)
                 self.deck.set_buttons({**body, **navs}, small_png=small)
+                with self._studio_lock:
+                    # A page-change event can race with a slow device write.  Only
+                    # publish targets when they still describe the visible page.
+                    if self.page == render_page == 1:
+                        self._summary_alert_target = summary_target
+                    elif self.page == render_page == 3:
+                        self._studio_key_targets = studio_targets or {}
                 self.rendered_minute = datetime.now().strftime("%H:%M")
             except Exception as e:
                 print(f"{datetime.now():%H:%M:%S} render error: {e}", flush=True)

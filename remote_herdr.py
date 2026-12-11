@@ -63,6 +63,7 @@ class Workspace:
     tab_names: dict[str, str] = field(default_factory=dict)  # 탭 id -> 이름
     members: list[Member] = field(default_factory=list)
     alert_tokens: dict[str, str] = field(default_factory=dict)  # terminal -> opaque provider version
+    alert_updated: dict[str, float] = field(default_factory=dict)  # terminal -> provider event time (ordering hint)
 
     def state_of(self, term: str) -> str:
         """확인(ack) 반영된 표시 상태: attention / done / working / idle."""
@@ -83,13 +84,16 @@ class Workspace:
         return (self.attention_terms or self.done_terms or self.working_terms or [None])[0]
 
     def add(self, term: str, app: str | None, status: str | None, top: bool = True,
-            subs: list[str] | None = None, pane: str | None = None, alert_token: str = "") -> None:
+            subs: list[str] | None = None, pane: str | None = None, alert_token: str = "",
+            updated: float = 0.0) -> None:
         kind = AGENTS.get(app or "")
         if not kind:
             return  # 셸·보조 프로세스 제외
         self.members.append(Member(term, self.term_tab.get(term), app, status, top, list(subs or []), pane, alert_token))
         if alert_token:
             self.alert_tokens[term] = alert_token
+        if updated:
+            self.alert_updated[term] = updated
         self.agents[kind] = self.agents.get(kind, 0) + 1
         if not top:  # 하위 작업자: 알림 없이 작업 중 여부만
             if status == "working":
@@ -186,35 +190,40 @@ def studio_state() -> StudioState:
     return _from_app() or _from_ssh()
 
 
-def alert_keys(ws: Workspace) -> set[tuple[str, str]]:
+AlertKey = tuple[str, str, str]  # terminal, opaque provider version, state
+
+
+def alert_keys(ws: Workspace) -> set[AlertKey]:
     """이 스페이스의 현재 알림들 (터미널, 상태)."""
-    return {_alert_key(ws, t, "attention") for t in ws.attention_terms} | \
-        {_alert_key(ws, t, "done") for t in ws.done_terms}
+    return {alert_key(ws, t, "attention") for t in ws.attention_terms} | \
+        {alert_key(ws, t, "done") for t in ws.done_terms}
 
 
-def _alert_key(ws: Workspace, term: str, state: str) -> tuple[str, str]:
-    return (ws.alert_tokens.get(term) or term, state)
+def alert_key(ws: Workspace, term: str, state: str) -> AlertKey:
+    # The provider version is opaque and need not be globally unique.  Keep the
+    # terminal in the identity so acknowledging one provider record cannot hide another.
+    return (term, ws.alert_tokens.get(term, ""), state)
 
 
-def alert_keys_for_terms(state: StudioState, terms: list[str]) -> set[tuple[str, str]]:
+def alert_keys_for_terms(state: StudioState, terms: list[str]) -> set[AlertKey]:
     """Current alert identities for terminal ids a person is already viewing."""
     wanted = set(terms)
-    out: set[tuple[str, str]] = set()
+    out: set[AlertKey] = set()
     for ws in state.workspaces:
-        out |= {_alert_key(ws, t, "attention") for t in ws.attention_terms if t in wanted}
-        out |= {_alert_key(ws, t, "done") for t in ws.done_terms if t in wanted}
+        out |= {alert_key(ws, t, "attention") for t in ws.attention_terms if t in wanted}
+        out |= {alert_key(ws, t, "done") for t in ws.done_terms if t in wanted}
     return out
 
 
-def apply_ack(state: StudioState, acked: set[tuple[str, str]]) -> StudioState:
+def apply_ack(state: StudioState, acked: set[AlertKey]) -> StudioState:
     """눌러서 확인한 알림은 깜빡이지 않도록 대기(idle)로 취급한 사본을 만든다.
 
-    같은 터미널이라도 상태가 바뀌어 새 알림이 생기면 (터미널, 상태) 키가 달라 다시 깜빡인다.
+    같은 터미널이라도 상태나 공급자 버전이 바뀌어 새 알림이 생기면 키가 달라 다시 깜빡인다.
     """
     out = []
     for w in state.workspaces:
-        att = [t for t in w.attention_terms if _alert_key(w, t, "attention") not in acked]
-        done = [t for t in w.done_terms if _alert_key(w, t, "done") not in acked]
+        att = [t for t in w.attention_terms if alert_key(w, t, "attention") not in acked]
+        done = [t for t in w.done_terms if alert_key(w, t, "done") not in acked]
         moved = (w.attention - len(att)) + (w.done - len(done))
         out.append(replace(w, attention=len(att), attention_terms=att, done=len(done), done_terms=done,
                            idle=w.idle + moved))
@@ -235,7 +244,8 @@ def tower_split(ws: Workspace) -> tuple[list[Member], Workspace]:
         if m.tab == main:
             continue
         rest.term_tab[m.term] = m.tab
-        rest.add(m.term, m.app, m.status, m.top, m.subs, m.pane, m.alert_token)
+        rest.add(m.term, m.app, m.status, m.top, m.subs, m.pane, m.alert_token,
+                 ws.alert_updated.get(m.term, 0.0))
     # 원본(ws)에서 확인 처리된 알림은 여기서도 제외
     rest.attention_terms = [t for t in rest.attention_terms if t in ws.attention_terms]
     rest.done_terms = [t for t in rest.done_terms if t in ws.done_terms]
@@ -397,6 +407,19 @@ def focus(ws: Workspace, step: int = 0) -> bool:
         ok = _do("space.select", "--id", ws.space_id)
     else:
         return False
+    platform_compat.raise_herdr()
+    return ok
+
+
+def focus_term(ws: Workspace, term: str) -> bool:
+    """Focus one explicit terminal from the displayed workspace snapshot."""
+    if AGENT_SOURCE == "hooks":
+        import hook_agents
+
+        return hook_agents.focus_session(term)
+    if term not in {m.term for m in ws.members}:
+        return False
+    ok = _do("agent.focus", "--terminal", term)
     platform_compat.raise_herdr()
     return ok
 

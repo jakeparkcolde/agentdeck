@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 import osc_providers
 import platform_compat
@@ -95,6 +96,7 @@ def _scan(host: str | None) -> list[dict]:
 
 
 _herdr_pids: dict[str, tuple[float, int]] = {}  # Herdr 터미널 주소 → (확인한 시각, 에이전트 pid)
+_herdr_observed: dict[str, float] = {}  # 훅 없는 live 터미널을 처음 본 시각 (혼합 소스 정렬용)
 _projects: dict[str, str] = {}  # 폴더 → 프로젝트 이름 (git 을 매번 부르지 않게)
 HERDR_PID_TTL = 60
 
@@ -203,16 +205,22 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
             best["herdr_terminal"] = addr
             best["top"] = bool(best.get("top", True)) and not (t.get("name") or t.get("parent"))
             best["status"] = t.get("status") or best.get("status") or "idle"
+            if best["status"] in remote_herdr.ATTENTION | {"done"} and t.get("turn") is not None:
+                best["alert_token"] = f"herdr:{addr}:{best['status']}:{t['turn']}"
             matched.add(id(best))
             continue
         cwd = t.get("cwd") or ""
         space = space_of(t)
+        status = t.get("status") or "idle"
         out.append({
-            "id": f"herdr-{addr}", "agent": agent, "session": addr, "status": t.get("status") or "idle",
+            "id": f"herdr-{addr}", "agent": agent, "session": addr, "status": status,
             "cwd": cwd, "project": space or _project_name(cwd, os.path.basename(cwd.rstrip("\\/")) or "?"),
             "host": LOCAL_HOST, "pid": pid, "platform": sys.platform, "app": "herdr", "app_pid": 0,
             "herdr_terminal": addr, "top": not t.get("name") and not t.get("parent"),
-            "started": 0, "_ssh": None, "_herdr_only": True,
+            "started": 0, "updated": _herdr_observed.setdefault(addr, time.time()),
+            "alert_token": f"herdr:{addr}:{status}:{t['turn']}"
+                if status in remote_herdr.ATTENTION | {"done"} and t.get("turn") is not None else "",
+            "_ssh": None, "_herdr_only": True,
         })
 
     # An empty result can also mean a transient hc failure.  Prune ghosts only when a usable live snapshot exists.
@@ -222,6 +230,8 @@ def _herdr_sessions(items: list[dict]) -> list[dict]:
         items[:] = [d for d in items if id(d) not in stale_ids]
     for addr in [a for a in _herdr_pids if a not in live]:
         _herdr_pids.pop(addr, None)
+    for addr in [a for a in _herdr_observed if a not in live]:
+        _herdr_observed.pop(addr, None)
     return out
 
 
@@ -278,8 +288,17 @@ def state(hosts: list[str | None]) -> StudioState:
         ws = groups.setdefault(name, Workspace(name, space_id=None))
         term = f"{d.get('_ssh') or 'local'}:{d['id']}"
         sessions[term] = d
-        ws.add(term, d.get("agent"), d.get("status"), bool(d.get("top", True)),
-               alert_token=str(d.get("alert_token") or ""))
+        status = d.get("status")
+        try:
+            updated = float(d.get("updated") or 0)
+        except (TypeError, ValueError, OverflowError):
+            updated = 0.0
+        # Hooks do not publish a provider token.  Their event timestamp makes a
+        # second completion on the same live session a distinct alert even if a
+        # 5-second poll did not observe the intervening working state.
+        token = d.get("alert_token") or (f"hook:{updated}" if updated and status in remote_herdr.ATTENTION | {"done"} else "")
+        ws.add(term, d.get("agent"), status, bool(d.get("top", True)),
+               alert_token=str(token), updated=updated)
     with _session_lock:
         _sessions = sessions
         _prune_tab_ids()
