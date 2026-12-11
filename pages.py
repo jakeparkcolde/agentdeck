@@ -4,15 +4,16 @@
   - 버튼 10/12 로 페이지 넘김, 11 은 즉시 갱신(길게 누르면 밝기 등 추후 확장)
 
 페이지 1 · 요약      : LLM 당 한 칸(남은 % + 5H/주간 미니 게이지), 페이스, 추천, 스튜디오 요약
-페이지 2 · 한도 그리드 : 열=LLM, 1줄=5H, 2줄=주간 (2줄 구성)
+페이지 2 · 한도 그리드 : 공급자마다 2×2 네 칸, 한 화면에 두 공급자
 페이지 3 · 스튜디오    : Herdr 스튜디오 프로젝트/에이전트 현황
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from config import CFG
 from d200 import Button
 from machines import MachineStat, Volume, external_drives
 from remote_herdr import TOWER_SPACE, Member, StudioState, TowerMeta, Workspace, child_kinds, tower_split
@@ -34,19 +35,33 @@ class Limit:
 
 
 @dataclass
+class QuotaSlot:
+    """공급자 상세 화면의 한 칸. limit 이 없으면 title/sub 상태 문구를 표시한다."""
+
+    label: str
+    limit: Limit | None = None
+    title: str | None = None
+    sub: str = ""
+    show_reset: bool = False
+
+
+@dataclass
 class LLM:
     name: str
     color: str
     five: Limit | None = None
     week: Limit | None = None
+    model_limits: list[tuple[str, Limit]] = field(default_factory=list)
     extra: str = ""  # 예: 크레딧
     login: bool = False  # 로그인이 풀려 한도를 못 읽는 상태 (칸을 길게 누르면 로그인 창)
     bars: list[tuple] | None = None
     week_note: str = ""
+    detail_slots: list[QuotaSlot] = field(default_factory=list)
 
     def binding(self) -> Limit | None:
         """더 빡빡한(남은 게 적은) 창."""
-        cands = [x for x in (self.five, self.week) if x and x.remaining is not None]
+        cands = [x for x in (self.five, self.week, *(lim for _, lim in self.model_limits))
+                 if x and x.remaining is not None]
         return min(cands, key=lambda x: x.remaining) if cands else None
 
 
@@ -133,6 +148,7 @@ def warn_fill(b: Button, f: Forecast | None) -> Button:
 def llm_forecast(m: "LLM", now: datetime) -> Forecast | None:
     """칸 하나에 띄울 가장 급한 경고: 바닥 예상(5H·주간) > 주간 다 못 씀."""
     fs = [forecast(m.five, now), forecast(m.week, now, waste=True)]
+    fs += [forecast(lim, now, waste=lim.window >= timedelta(days=1)) for _, lim in m.model_limits]
     fast = [f for f in fs if f and f.kind == "fast"]
     if fast:
         return min(fast, key=lambda f: f.hours or 0)
@@ -174,6 +190,10 @@ def llm_tile(m: LLM, now: datetime | None = None) -> Button:
         five = m.five.remaining if m.five else None
         week = m.week.remaining if m.week else None
         bars = [("5H", five, color_for(five)), ("주간", week, color_for(week))]
+        model = min(((name, lim) for name, lim in m.model_limits if lim.remaining is not None),
+                    key=lambda item: item[1].remaining, default=None)
+        if model:
+            bars.append((model[0], model[1].remaining, color_for(model[1].remaining)))
     return Button(
         header=m.name,
         title="" if m.bars is not None else pct(b.remaining if b else None),
@@ -185,7 +205,40 @@ def llm_tile(m: LLM, now: datetime | None = None) -> Button:
     )
 
 
-def page_summary(llms: list[LLM], studio: StudioState, now: datetime, blink_on: bool = False) -> dict[int, Button]:
+def reset_list(llms: list[LLM], now: datetime) -> list[tuple[str, str, datetime, float | None]]:
+    """요약의 리셋 칸이 보여 줄 순서: [(LLM 이름, 창, 리셋 시각, 남은 비율)].
+
+    맨 앞 = 원래의 '다음 리셋' (쓰기 시작한 창 중 가장 먼저 리셋). 그 뒤는 나머지 모든 창을 리셋 순서대로
+    (아직 안 쓴 창도 포함: 다른 서비스 리셋 날짜를 보려고 누를 때).
+    """
+    every = sorted(((m.name, label, lim.reset, lim.remaining) for m in llms
+                    for label, lim in (("5H", m.five), ("주간", m.week), *m.model_limits)
+                    if lim and lim.reset and lim.reset > now),
+                   key=lambda x: x[2])
+    used = [e for e in every if (e[3] or 0) < 0.999]
+    return [used[0]] + [e for e in every if e is not used[0]] if used else every
+
+
+def reset_tile(llms: list[LLM], now: datetime, pick: int = 0) -> Button:
+    """리셋 칸. pick 0 = 다음 리셋, 누를 때마다 다음 항목 (reset_list 순서로 돌아간다).
+
+    쓰기 시작한 창이 하나도 없으면 원래처럼 pick 0 은 빈 칸이고, 누르면 안 쓴 창들의 리셋을 보여 준다.
+    """
+    items = reset_list(llms, now)
+    has_next = bool(items) and (items[0][3] or 0) < 0.999
+    seq: list = items if has_next else [None, *items]
+    entry = seq[pick % len(seq)] if seq else None
+    if entry is None:
+        return Button(bg=BG)
+    name, label, reset, remaining = entry
+    n = items.index(entry)
+    header = "다음 리셋" if has_next and n == 0 else f"리셋 {n + 1}/{len(items)}"
+    sub = f"{name.split()[0]} {label}" + (" · 안 씀" if (remaining or 0) >= 0.999 else "")
+    return Button(header=header, title=until(reset, now), sub=sub, bg=BG, accent=DIM)
+
+
+def page_summary(llms: list[LLM], studio: StudioState, now: datetime, blink_on: bool = False,
+                 reset_pick: int = 0) -> dict[int, Button]:
     p: dict[int, Button] = {i: Button(bg=BG) for i in (0, 1, 2, 5, 6, 7)}  # 안 쓰는 LLM 자리는 빈 칸
     for i, m in enumerate(llms[:3]):
         p[i] = llm_tile(m, now)
@@ -197,15 +250,8 @@ def page_summary(llms: list[LLM], studio: StudioState, now: datetime, blink_on: 
                       bg=BG, accent=best.color)
     else:
         p[3] = Button(bg=BG)
-    # 다음 리셋
-    # 다 남아 있는 창(=아직 안 씀)은 리셋 의미가 없으니 제외
-    resets = [(m.name, l.reset) for m in llms for l in (m.five, m.week)
-              if l and l.reset and l.reset > now and (l.remaining or 0) < 0.999]
-    if resets:
-        name, r = min(resets, key=lambda x: x[1])
-        p[4] = Button(header="다음 리셋", title=until(r, now), sub=name, bg=BG, accent=DIM)
-    else:
-        p[4] = Button(bg=BG)
+    # 다음 리셋 (다 남아 있는 창 = 아직 안 씀 은 제외). 누르면 다른 서비스·창의 리셋을 차례로 (reset_list)
+    p[4] = reset_tile(llms, now, reset_pick)
     # 2줄: 주간 페이스 3칸 + 스튜디오 2칸
     for i, m in enumerate(llms[:3]):
         pc, fc = pace(m.week, now), forecast(m.week, now, waste=True)
@@ -251,36 +297,67 @@ def credit_tiles(name: str, color: str, d: dict, now: datetime) -> tuple[Button,
     return top, bottom
 
 
-def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict]] | None = None) -> dict[int, Button]:
-    """LLM 한 개당 한 열(5H/주간), 그 뒤에 웹 크레딧 서비스 한 개당 한 열."""
-    p: dict[int, Button] = {}
-    for k, (name, color, d) in enumerate(credits or []):
-        col = len(llms) + k
-        if col < 5:
-            p[col], p[5 + col] = credit_tiles(name, color, d, now)
-    for col in range(5):
-        if col in p:
-            continue
-        m = llms[col] if col < len(llms) else None
-        for row, attr, label in ((0, "five", "5H"), (1, "week", "주간")):
-            idx = row * 5 + col
-            if m is None:
-                p[idx] = Button(bg=BG)
-                continue
-            lim: Limit | None = getattr(m, attr)
-            if m.login:
-                p[idx] = login_tile(f"{m.name.split()[0]} {label}")
-            elif lim is None or lim.remaining is None:
-                p[idx] = Button(header=f"{m.name.split()[0]} {label}", title="-", sub="없음", bg=BG, accent=m.color)
-            else:
-                fc = forecast(lim, now, waste=attr == "week")  # 5H 는 금방 리셋되니 "다 못 씀"은 안 봄
-                sub = forecast_text(fc) if fc else f"리셋 {until(lim.reset, now)}"
-                if attr == "week" and m.week_note:
-                    sub = f"{m.week_note} · {sub}"
-                p[idx] = warn_fill(Button(header=f"{m.name.split()[0]} {label}", title=pct(lim.remaining),
-                                          sub=sub, bg=BG,
-                                          accent=m.color, ratio=lim.remaining), fc)
-                p[idx].accent = m.color
+def _detail_slots(m: LLM) -> list[QuotaSlot]:
+    """항상 네 칸. 구형 호출자는 기본 두 창과 모델 창으로 자동 구성한다."""
+    if m.detail_slots:
+        slots = list(m.detail_slots[:4])
+    else:
+        models = sorted(m.model_limits, key=lambda item: item[1].remaining if item[1].remaining is not None else 2)
+        slots = [QuotaSlot("5H", m.five), QuotaSlot("주간", m.week)]
+        slots += [QuotaSlot(name, lim) for name, lim in models[:2]]
+    while len(slots) < 4:
+        slots.append(QuotaSlot("추가 한도", title="-", sub="없음"))
+    return slots
+
+
+def _quota_tile(provider: str, color: str, slot: QuotaSlot, now: datetime, login: bool = False) -> Button:
+    header = f"{provider.split()[0]} {slot.label}"
+    if login:
+        return login_tile(header)
+    lim = slot.limit
+    if lim is None or lim.remaining is None:
+        return Button(header=header, title=slot.title or "-", sub=slot.sub or "없음", bg=BG, accent=color)
+    fc = forecast(lim, now, waste=lim.window >= timedelta(days=1))
+    sub = slot.sub or (f"리셋 {until(lim.reset, now)}" if slot.show_reset or not fc else forecast_text(fc))
+    tile = warn_fill(Button(header=header, title=pct(lim.remaining), sub=sub, bg=BG,
+                            accent=color, ratio=lim.remaining), fc)
+    tile.accent = color
+    return tile
+
+
+def quota_page_count(llms: list[LLM], credits: list[tuple[str, str, dict]] | None = None) -> int:
+    """한 화면에 두 공급자씩 표시한다."""
+    return max(1, (len(llms) + len(credits or []) + 1) // 2)
+
+
+def _credit_slots(name: str, color: str, d: dict, now: datetime) -> tuple[str, str, list[QuotaSlot]]:
+    top, bottom = credit_tiles(name, color, d, now)
+    return name, color, [
+        QuotaSlot("크레딧", title=top.title, sub=top.sub),
+        QuotaSlot("요금제", title=bottom.title, sub=bottom.sub),
+        QuotaSlot("추가 한도", title="-", sub="없음"),
+        QuotaSlot("상태", title="정상" if d else "-", sub="웹에서 수집" if d else "확인 전"),
+    ]
+
+
+def page_grid(llms: list[LLM], now: datetime, credits: list[tuple[str, str, dict]] | None = None,
+              page: int = 0) -> dict[int, Button]:
+    """공급자당 2×2 네 칸. 세 번째 공급자부터는 오른쪽 이전/다음 칸으로 넘긴다."""
+    providers: list[tuple[str, str, list[QuotaSlot], bool]] = [
+        (m.name, m.color, _detail_slots(m), m.login) for m in llms
+    ]
+    providers += [(*_credit_slots(name, color, data, now), False) for name, color, data in credits or []]
+    pages = quota_page_count(llms, credits)
+    page %= pages
+    shown = providers[page * 2:page * 2 + 2]
+    positions = ((0, 1, 5, 6), (2, 3, 7, 8))
+    p = {i: Button(bg=BG) for i in range(10)}
+    for (name, color, slots, login), indexes in zip(shown, positions):
+        for slot, idx in zip(slots, indexes):
+            p[idx] = _quota_tile(name, color, slot, now, login)
+    if pages > 1:
+        p[4] = Button(header="이전 공급자", title="◀", sub=f"{page + 1}/{pages}", bg=NAV_BG, accent=DIM)
+        p[9] = Button(header="다음 공급자", title="▶", sub=f"{page + 1}/{pages}", bg=NAV_BG, accent=DIM)
     return p
 
 
@@ -297,21 +374,44 @@ def _alert_tile(header: str, title: str, sub: str, color: str, blink_on: bool, t
     return Button(header=header, raw_header=raw, title=title, sub=sub, bg=theme["bg"], accent=color, border=color)
 
 
+# 작업 현황 칸의 프로젝트 이름: "large"(기본) = 이름을 크게 두 줄까지, "small" = 원래처럼 위 작은 줄
+AGENT_NAMES: str = CFG.get("agent_names", "large")
+# 에이전트 구분: 이름 뒤 띠 색 + 아래 줄 이름 (덱 LCD 에서 글씨 색만으로는 구별이 안 돼서 넓은 띠로).
+# C=Claude Code, X=Codex, A=agy. config.json "agent_colors" 로 바꿀 수 있다
+AGENT_COLORS: dict[str, str] = {"C": "#d9773f", "X": "#3a8fd9", "A": "#9a6fd9", **(CFG.get("agent_colors") or {})}
+AGENT_LABELS: dict[str, str] = {"C": "Claude", "X": "Codex", "A": "AGY"}
+
+
 def studio_tile(w: Workspace, blink_on: bool, header: str | None = None, theme: dict = STUDIO_THEME) -> Button:
     """스튜디오 한 칸: 알림(결정/완료) 깜빡임 + 실행 중 에이전트 수."""
     raw = header is None  # 스튜디오 이름(사용자 데이터)은 번역하지 않음
     header = header or w.name.replace(" · 스튜디오", "")
-    # 아래 줄: 에이전트 종류별 개수(C=Claude, X=Codex, A=agy) + 지금 실행 중인 수
-    mix = " ".join(f"{k}{v}" for k, v in sorted(w.agents.items()))
+    # 아래 줄: 에이전트 종류별 개수 + 지금 실행 중인 수. 프로젝트 칸은 Claude · Codex 처럼 이름으로 (한 개면 숫자 생략)
+    kinds = sorted(k for k, n in w.agents.items() if n)
+    if raw and kinds:
+        mix = " ".join(AGENT_LABELS.get(k, k) + (str(w.agents[k]) if len(kinds) > 1 or w.agents[k] > 1 else "")
+                       for k in kinds)
+    else:
+        mix = " ".join(f"{k}{v}" for k, v in sorted(w.agents.items()))
     running = f"{mix} · 실행 {w.working}" if mix else f"실행 {w.working}"
     if w.attention:
-        return _alert_tile(header, f"결정 {w.attention}", running, YELLOW, blink_on, theme, raw)
-    if w.done:
-        return _alert_tile(header, f"완료 {w.done}", running, GREEN, blink_on, theme, raw)
-    if w.working:
-        return Button(header=header, raw_header=raw, title=f"작업 {w.working}", sub=running, bg=theme["bg"], accent=theme["accent"],
-                      border=theme["accent"])
-    return Button(header=header, raw_header=raw, title="대기", sub=running, bg=theme["bg"], accent=theme["idle"])
+        b = _alert_tile(header, f"결정 {w.attention}", running, YELLOW, blink_on, theme, raw)
+    elif w.done:
+        b = _alert_tile(header, f"완료 {w.done}", running, GREEN, blink_on, theme, raw)
+    elif w.working:
+        b = Button(header=header, raw_header=raw, title=f"작업 {w.working}", sub=running, bg=theme["bg"], accent=theme["accent"],
+                   border=theme["accent"])
+    else:
+        b = Button(header=header, raw_header=raw, title="대기", sub=running, bg=theme["bg"], accent=theme["idle"])
+    b.name_first = raw and AGENT_NAMES != "small"  # 프로젝트 칸만 (기타 총괄 같은 고정 이름은 그대로)
+    if b.name_first and not (w.attention or w.done or w.working):
+        b.accent = "#ffffff"  # 큰 모양에선 상태 글씨를 accent 로 칠하므로, 대기는 흐린 회색 대신 흰색 (덱에서 잘 읽히게)
+    # 이름 뒤 띠 = 에이전트 색 (테두리·깜빡임·상태 글씨는 상태 색). 섞여 있으면 띠를 나눠 칠한다
+    colors = [AGENT_COLORS[k] for k in kinds if k in AGENT_COLORS]
+    if b.name_first and colors:
+        b.header_bg = colors[0] if len(colors) == 1 else colors
+        b.header_fg = "#16161e"
+    return b
 
 
 APP_LABEL = {"claude-code": "Claude", "codex": "Codex", "antigravity": "AGY"}

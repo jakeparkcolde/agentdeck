@@ -429,14 +429,30 @@ def _remember_tab(term: str, record: dict, tab_id: str) -> None:
             _tab_ids[_tab_key(term, record)] = tab_id
 
 
+def _herdr_seen_terms(sessions: dict[str, dict]) -> list[str]:
+    local = [(term, d) for term, d in sessions.items()
+             if d.get("_ssh") is None and d.get("herdr_terminal") and "/" not in d["herdr_terminal"]
+             and not _other_app(d)]
+    if not local:
+        return []
+    focused = remote_herdr.focused_terminal()
+    out = []
+    for term, d in local:
+        t = d["herdr_terminal"]
+        if (focused and t == focused) or (d.get("status") == "done" and remote_herdr.seen_in_herdr(t)):
+            out.append(term)  # 완료는 Herdr 창에서 본 기록으로도 (결정 필요는 지금 보고 있을 때만)
+    return out
+
+
 def seen_terms() -> list[str]:
-    """Sessions the local user is already viewing in an OSC provider or Windows Terminal."""
+    """Sessions the local user is already viewing in an OSC provider, Herdr or Windows Terminal."""
     with _session_lock:
         sessions, known = _sessions, _tab_ids.copy()
     out = [term for term, d in sessions.items()
            if OSC7501_ENABLED and d.get("_ssh") is None and d.get("status_provider") and osc_providers.seen(d)]
     if not platform_compat.IS_WINDOWS:
         return out
+    out.extend(t for t in _herdr_seen_terms(sessions) if t not in out)
     info = platform_compat.foreground_terminal_tab_info()
     if not info:
         return out

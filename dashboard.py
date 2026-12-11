@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import signal
 import threading
 import time
@@ -19,8 +20,9 @@ from clock import render_clock, render_market, render_message, render_timer, ren
 from d200 import SMALL_BACKGROUND, Button, InputEvent
 from drivers import open_deck
 from machines import MachineStat, machine_stats
-from pages import (LLM, Limit, color_for, nav, nav_device, nav_worktrees, page_device, page_grid, page_machines,
-                   page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct)
+from pages import (LLM, Limit, QuotaSlot, color_for, nav, nav_device, nav_worktrees, page_device, page_grid,
+                   page_machines, page_pomodoro, page_market, page_studio, page_summary, page_worktrees, pct,
+                   quota_page_count)
 import market
 from aquarium import Aquarium
 from games import Games
@@ -38,7 +40,7 @@ import shortcuts
 import intro
 from sfx import ambient, play
 from fireplace import Fireplace
-from scenes import Beach, Rain
+from scenes import Beach, make_rain
 from mole import MOLE_HOSTS, dryrun_info, empty_trash, mole_status, refresh_dryrun, run_clean, run_purge, trash_info
 from machines import MACHINES
 from worktrees import Worktree, ask_tower, open_in_herdr, remove_worktree, worktrees
@@ -48,7 +50,7 @@ from remote_agy import agy_quota
 import remote_agy
 from remote_herdr import (TOWER_SPACE, StudioState, TowerMeta, Workspace, alert_keys, alert_keys_for_terms, apply_ack,
                           focus, studio_state, tower_meta, tower_split, unzoom_pane, zoom_pane)
-from usage import claude_usage, codex_live, codex_usage
+from usage import claude_live, claude_usage, codex_live, codex_usage
 
 REFRESH_SEC = 30
 BRIGHTNESS_STEPS = [20, 50, 80, 100]
@@ -78,6 +80,30 @@ REPEAT_WINDOW = 30  # 같은 칸 반복 누름으로 보는 시간(초)
 # Windows · 훅 방식: 깜빡이는 세션의 Windows Terminal 탭을 맨 앞에서 보고 있으면 확인한 것으로 친다 (config "seen_ack": false 로 끔)
 SEEN_ACK = platform_compat.IS_WINDOWS and AGENT_SOURCE == "hooks" and CFG.get("seen_ack", True)
 SEEN_POLL_SEC = 2
+RESET_PICK_SEC = 15  # 요약 리셋 칸을 눌러 다른 리셋을 본 뒤 '다음 리셋'으로 돌아가기까지
+# 홈 넓은 칸: 평소엔 시계. 코드가 바뀐 뒤 처음 켜졌을 때만 '새로 바뀐 것'을 이만큼 보여 준다 (넓은 칸을 끝까지 넘기면 바로 시계로)
+HOME_FRESH_SEC = 3600
+HOME_NOTES_SEC = 60  # 시계일 때 넓은 칸을 짧게 누르면 최근 업데이트를 이만큼 보여 준다
+# 홈 첫 화면에 페이지 대신 둘 앱 바로가기 (config "home_apps", 첫 4개). 나머지는 더보기. 없으면 원래 홈 그대로.
+#   [{"name": "터미널", "sub": "Windows Terminal", "icon": "terminal", "color": "#9ece6a",
+#     "open": {"windows": "wt.exe", "mac": "/System/Applications/Utilities/Terminal.app"}, "focus": "WindowsTerminal.exe"}]
+#   open: 주소·앱·파일 (OS 별로 다르면 windows/mac/linux 로 나눠 적는다). focus: 이미 켜져 있으면 그 창을 앞으로 (Windows).
+#   짧게 = 켜져 있으면 앞으로 / 없으면 열기, 길게 = 새로 열기. 그 OS 에 open 이 없거나 null 이면 빈 칸.
+HOME_APPS = CFG.get("home_apps") if isinstance(CFG.get("home_apps"), list) else None
+HOME_APP_SLOTS = 4
+APP_BASE = -100  # home_items 의 페이지 자리에 쓰는 앱 번호 (APP_BASE - i)
+EMPTY_SLOT = -3
+
+
+def app_target(app: dict | None) -> str:
+    """이 OS 에서 열 대상. 없으면 ''."""
+    if not isinstance(app, dict):
+        return ""
+    o = app.get("open")
+    if isinstance(o, dict):
+        key = "mac" if platform_compat.IS_MAC else "windows" if platform_compat.IS_WINDOWS else "linux"
+        o = o.get(key)
+    return str(o) if o else ""
 
 
 def signature(s: StudioState) -> tuple:
@@ -99,23 +125,66 @@ def _agy_label(name: str) -> str:
     return "".join(c for c in name if c.isascii() and c.isalnum())[:4].upper() or "GRP"
 
 
+def _model_limit_label(name: str) -> str:
+    """작은 막대에 들어갈 모델군 이름."""
+    lower = name.lower()
+    for part, label in (("fable", "FBL"), ("opus", "OPUS"), ("sonnet", "SON"), ("spark", "SPRK")):
+        if part in lower:
+            return label
+    compact = "".join(c for c in name if c.isascii() and c.isalnum())
+    return compact[:4].upper() or "MDL"
+
+
 def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
     """Claude(statusline 스냅샷), Codex(실시간), agy(config 의 agy.host) 한도를 모은다."""
+    f_claude = pool.submit(claude_live)
     f_codex = pool.submit(codex_live)
     f_agy = pool.submit(agy_quota)
     cu = claude_usage()
+    if live := f_claude.result():
+        if live.five_hour.used_percent is not None:
+            cu.five_hour = live.five_hour
+        if live.seven_day.used_percent is not None:
+            cu.seven_day = live.seven_day
+        cu.model_limits = live.model_limits
     xu = f_codex.result() or codex_usage()
     ag = f_agy.result()
 
     def lim(used, reset, win):
         return Limit(None if used is None else 1 - used / 100, reset, win)
 
+    def models(items):
+        return [(_model_limit_label(item.name),
+                 lim(item.window.used_percent, item.window.resets_at,
+                     timedelta(minutes=item.window_minutes) if item.window_minutes else WEEK))
+                for item in items if item.window.used_percent is not None]
+
     claude = LLM("CLAUDE", "#d97757",
                  five=lim(cu.five_hour.used_percent, cu.five_hour.resets_at, W5),
-                 week=lim(cu.seven_day.used_percent, cu.seven_day.resets_at, WEEK))
-    codex = LLM("CODEX", "#10a37f", week=lim(xu.primary.used_percent, xu.primary.resets_at, WEEK))
+                 week=lim(cu.seven_day.used_percent, cu.seven_day.resets_at, WEEK),
+                 model_limits=models(cu.model_limits))
+    codex = LLM("CODEX", "#10a37f", week=lim(xu.primary.used_percent, xu.primary.resets_at, WEEK),
+                model_limits=models(xu.model_limits))
     if xu.secondary.used_percent is not None:
         codex.five = lim(xu.secondary.used_percent, xu.secondary.resets_at, W5)
+
+    claude_model = min(claude.model_limits, key=lambda item: item[1].remaining
+                       if item[1].remaining is not None else 2, default=None)
+    claude.detail_slots = [
+        QuotaSlot("5H", claude.five), QuotaSlot("주간", claude.week),
+        QuotaSlot(claude_model[0], claude_model[1], show_reset=True) if claude_model else
+        QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
+        QuotaSlot("API 크레딧", title="-", sub="연결 필요"),
+    ]
+
+    codex_model = min(codex.model_limits, key=lambda item: item[1].remaining
+                      if item[1].remaining is not None else 2, default=None)
+    codex.detail_slots = [
+        QuotaSlot("5H", codex.five), QuotaSlot("주간", codex.week),
+        QuotaSlot(codex_model[0], codex_model[1], show_reset=True) if codex_model else
+        QuotaSlot("상위 모델", title="-", sub="현재 제한 없음"),
+        QuotaSlot("API 크레딧", title="-", sub="연결 필요"),
+    ]
     out = [claude]
     if Path(f"{Path.home()}/.codex").exists():  # Codex 를 한 번도 안 쓴 맥이면 칸을 빼고 앞으로 당긴다
         out.append(codex)
@@ -146,6 +215,24 @@ def collect_llms(pool: ThreadPoolExecutor) -> list[LLM]:
         agy.five = Limit(five.remaining, five.reset, W5)
     if week:
         agy.week = Limit(week.remaining, week.reset, WEEK)
+    if week:
+        primary_label = _agy_label(week.group)
+        primary = groups[week.group]
+        others = [b for b in weekly if b.group != week.group]
+        other_week = min(others, key=lambda b: b.remaining, default=None)
+        other_label = _agy_label(other_week.group) if other_week else "추가"
+        other_group = groups[other_week.group] if other_week else {"5h": None, "weekly": None}
+
+        def agy_slot(label: str, bucket, window: timedelta) -> QuotaSlot:
+            return QuotaSlot(label, Limit(bucket.remaining, bucket.reset, window) if bucket else None,
+                             sub="" if bucket else "없음")
+
+        agy.detail_slots = [
+            agy_slot(f"{primary_label} 5H", primary["5h"], W5),
+            agy_slot(f"{primary_label} 주간", primary["weekly"], WEEK),
+            agy_slot(f"{other_label} 5H", other_group["5h"], W5),
+            agy_slot(f"{other_label} 주간", other_group["weekly"], WEEK),
+        ]
     return out + [agy]
 
 
@@ -172,6 +259,7 @@ class Dashboard:
         self.deck.on_connect = self.on_reconnect
         self.pool = LoggingPool(max_workers=8)
         self.page = 1
+        self.quota_page = 0  # 한도 화면: 공급자 두 개씩 묶은 내부 페이지
         self.brightness_idx = 2
         self.llms: list[LLM] = []
         self.studio = StudioState(False, [])
@@ -188,6 +276,7 @@ class Dashboard:
         self.raw_studio = StudioState(False, [])  # Herdr 원본 상태
         self.acked: set[tuple[str, str]] = set()  # 눌러서 확인한 알림 (터미널, 상태)
         self.seen_busy = False  # ack_seen 이 도는 중 (겹쳐 돌지 않게)
+        self.reset_pick, self.reset_pick_at = 0, 0.0  # 요약 리셋 칸에서 몇 번째 리셋을 보는지
         self.last_focus: tuple[str, int, float] = ("", 0, 0.0)  # (스페이스 이름, 누른 횟수, 시각)
         self.row_names: list[str] = []  # 3페이지 가운데 줄 스튜디오 순서
         self.row_lock_until = 0.0
@@ -197,7 +286,7 @@ class Dashboard:
         self.market_view = 0  # market.VIEWS 순서
         self.aquarium = Aquarium(int(CFG.get("aquarium_fish", 14)))  # 물고기 수 (config)
         self.fireplace = Fireplace()
-        self.rain = Rain()
+        self.rain = make_rain()  # ~/.cache/d200/rain_photo.png 가 있으면 사진 배경 비멍
         self.beach = Beach()
         # 멍때리기 화면: aqua(물멍) | fire(불멍). 화면보호기는 config "screensaver_scene" (aqua·fire·번갈아 alternate)
         self.saver_cfg = CFG.get("screensaver_scene", "aqua")
@@ -210,6 +299,7 @@ class Dashboard:
         self.home_notes: list[str] = []
         self.home_fresh = False
         self.home_note_page = 0
+        self.home_notes_until = 0.0  # 이때까지 홈 넓은 칸에 업데이트 내용 (지나면 시계)
         self.home_extra: list[tuple[int, str, str, str, str]] = []
         self.home_more = False  # 홈 바로가기가 10개를 넘으면 둘째 화면
         self.pres = present.Presenter()
@@ -323,6 +413,10 @@ class Dashboard:
             else:
                 ok = remote_agy.open_login()
                 self.toast("AGY", ["터미널에서 로그인", "끝나면 agy 종료"] if ok else ["터미널을 못 열었어요"], "#7aa2f7", 6)
+        elif self.page == 2 and ev.index in (4, 9) and held < LONG_PRESS:
+            pages = quota_page_count(self.llms, self.quota_credits())
+            self.quota_page = (self.quota_page + (-1 if ev.index == 4 else 1)) % pages
+            self.render()
         elif ev.index == 10:
             self.page = PAGES if self.page in (HOME_PAGE, 1) else self.page - 1
             if self.page == AQUA_PAGE:
@@ -349,6 +443,9 @@ class Dashboard:
             self.on_studio_press(ev.index)
         elif self.page == 5 and (ev.index < 10 or ev.index >= 13):  # 넓은 타이머 칸(13·14)도 조작 가능
             self.on_pomodoro_press(ev.index, held)
+        elif self.page == 1 and ev.index == 4:  # 요약 리셋 칸: 누를 때마다 다른 서비스·창의 리셋 (15초 뒤 '다음 리셋'으로)
+            self.reset_pick, self.reset_pick_at = self.reset_pick + 1, time.time()
+            self.render()
         elif self.page == 1 and ev.index == 8 and (self.studio.attention or self.studio.done):  # 요약 스튜디오 칸: 알림 있는 곳으로
             alerts = [w for w in self.studio.workspaces if w.attention] or [w for w in self.studio.workspaces if w.done]
             self.focus_ws(alerts[0])
@@ -363,7 +460,11 @@ class Dashboard:
                     self.render()
             elif ev.index < len(items):
                 pg = items[ev.index][0]
-                if pg < 0:  # 더보기 / 처음으로
+                if pg <= APP_BASE:  # 앱 바로가기
+                    self.open_home_app(APP_BASE - pg, held >= LONG_PRESS)
+                elif pg == EMPTY_SLOT:
+                    pass
+                elif pg < 0:  # 더보기 / 처음으로
                     self.home_more = pg == -1
                     self.render()
                 elif pg == AQUA_PAGE:
@@ -371,9 +472,17 @@ class Dashboard:
                     self.render()
                 else:
                     self.go_page(pg)
-        elif self.page == HOME_PAGE and ev.index >= 13:  # 홈 넓은 칸 짧게: 다음 업데이트 내용
+        elif self.page == HOME_PAGE and ev.index >= 13:  # 홈 넓은 칸 짧게: 시계 ↔ 업데이트 내용 (끝까지 넘기면 시계로)
             if held < updater.HOLD_SEC:
-                self.home_note_page += 1
+                now = time.time()
+                if now >= self.home_notes_until:
+                    self.home_note_page, self.home_notes_until = 0, now + HOME_NOTES_SEC
+                else:
+                    self.home_note_page += 1
+                    if self.home_note_page >= self.home_note_pages():
+                        self.home_note_page, self.home_notes_until = 0, 0.0
+                    else:
+                        self.home_notes_until = max(self.home_notes_until, now + HOME_NOTES_SEC)
                 self.render()
         elif self.page in CLOCK_PAGES and ev.index >= 13:  # 시계 넓은 칸 짧게: 업데이트 안내
             st = updater.status()
@@ -421,10 +530,15 @@ class Dashboard:
         """요약(1페이지)·한도(2페이지)에서 idx 칸이 '로그인 필요' 상태인 LLM 칸인지."""
         if idx >= 10:
             return False
-        col = idx % 5
-        if self.page == 1 and col >= 3:
-            return False
-        return col < len(self.llms) and self.llms[col].login
+        if self.page == 1:
+            col = idx % 5
+            return col < 3 and col < len(self.llms) and self.llms[col].login
+        local = 0 if idx in (0, 1, 5, 6) else (1 if idx in (2, 3, 7, 8) else None)
+        provider = self.quota_page * 2 + local if local is not None else len(self.llms)
+        return provider < len(self.llms) and self.llms[provider].login
+
+    def quota_credits(self) -> list[tuple[str, str, dict]]:
+        return [(name, color, data) for key, name, color in WEB_CREDITS if (data := web_credits.load(key))]
 
     def home_items(self) -> list[tuple[int, str, str, str, str]]:
         """(페이지, 이름, 설명, 아이콘, 색)"""
@@ -439,10 +553,37 @@ class Dashboard:
         if short := shortcuts.home_item(SHORT_PAGE):
             items.append(short)
         items += self.home_extra
+        more, back = (-1, "더보기", "다음 바로가기", "sparkle", "#565f89"), (-2, "처음으로", "첫 바로가기", "home", "#565f89")
+        if HOME_APPS is not None:  # 첫 화면 = 요약~뽀모도로 5칸 + 앱 4칸 + 더보기
+            apps = []
+            for i in range(HOME_APP_SLOTS):
+                a = HOME_APPS[i] if i < len(HOME_APPS) else None
+                if app_target(a):
+                    apps.append((APP_BASE - i, str(a.get("name", "")), str(a.get("sub", "")),
+                                 str(a.get("icon") or "sparkle"), str(a.get("color") or "#7aa2f7")))
+                else:
+                    apps.append((EMPTY_SLOT, "", "", "", ""))
+            overflow = []
+            for i, a in enumerate(HOME_APPS[HOME_APP_SLOTS:], HOME_APP_SLOTS):
+                if app_target(a):
+                    overflow.append((APP_BASE - i, str(a.get("name", "")), str(a.get("sub", "")),
+                                     str(a.get("icon") or "sparkle"), str(a.get("color") or "#7aa2f7")))
+            return (overflow + items[5:])[:9] + [back] if self.home_more else items[:5] + apps + [more]
         if len(items) <= 10:
             return items
-        more, back = (-1, "더보기", "다음 바로가기", "sparkle", "#565f89"), (-2, "처음으로", "첫 바로가기", "home", "#565f89")
         return items[9:] + [back] if self.home_more else items[:9] + [more]
+
+    def open_home_app(self, i: int, new: bool) -> None:
+        a = HOME_APPS[i] if HOME_APPS and i < len(HOME_APPS) else None
+        target = app_target(a)
+        if not target:
+            return
+        if not platform_compat.open_app(target, str(a.get("focus") or ""), new=new):
+            self.toast("열지 못했어요", [str(a.get("name", "")), target[:30]], "#f7768e", 4)
+
+    def home_note_pages(self) -> int:
+        n = len(intro.incoming()) if updater.status()["behind"] else len(self.home_notes)
+        return max(1, math.ceil(n / 4))
 
     def render_home(self) -> None:
         if not self.deck.connected.is_set():
@@ -465,14 +606,18 @@ class Dashboard:
         body = {}
         items = self.home_items()
         for i in range(10):
-            if i < len(items):
+            if i < len(items) and items[i][0] != EMPTY_SLOT:
                 _, title, sub, icon, color = items[i]
                 body[i] = Button(image=intro.shortcut_tile(title, sub, icon, color))
             else:
                 body[i] = Button(bg="#16161e")
         st = updater.status()
-        small = intro.home_wide(self.home_notes, self.home_fresh, intro.incoming() if st["behind"] else [],
-                                st["behind"], self.home_note_page)
+        if time.time() < self.home_notes_until:
+            small = intro.home_wide(self.home_notes, self.home_fresh, intro.incoming() if st["behind"] else [],
+                                    st["behind"], self.home_note_page)
+        else:  # 평소: 시계 (새 버전이 있으면 시계 칩으로 알린다)
+            small = render_clock(status=self.clock_status())
+            self.rendered_minute = datetime.now().strftime("%H:%M")
         if self.wt_msg and time.time() < self.wt_msg[3]:
             small = render_message(*self.wt_msg[:3])
         navs = nav(self.page, PAGES, self.brightness, ("홈", f"길게: 밝기 {self.brightness}"))
@@ -488,6 +633,7 @@ class Dashboard:
             self.page = HOME_PAGE
             return
         self.home_notes, self.home_fresh = intro.whats_new(), intro.is_new()
+        self.home_notes_until = time.time() + HOME_FRESH_SEC if self.home_fresh else 0.0
         self.intro_on, self.intro_skip = True, False
         sub = intro.version_text()
         play("intro")
@@ -964,9 +1110,11 @@ class Dashboard:
                     print(f"{datetime.now():%H:%M:%S} parcel render error: {e}", flush=True)
                 return
             if self.page == 1:
-                body = page_summary(self.llms, self.studio, now, self.blink_on)
+                body = page_summary(self.llms, self.studio, now, self.blink_on, self.reset_pick)
             elif self.page == 2:
-                body = page_grid(self.llms, now, [(n, c, d) for k, n, c in WEB_CREDITS if (d := web_credits.load(k))])
+                credits = self.quota_credits()
+                self.quota_page %= quota_page_count(self.llms, credits)
+                body = page_grid(self.llms, now, credits, self.quota_page)
             elif self.page == 3:
                 body = page_studio(self.studio, self.blink_on, self.studio_row(), self.tower_meta)
             elif self.page == 4:
@@ -1086,6 +1234,8 @@ class Dashboard:
                 if self.fetch_now.wait(1) or self.stop.is_set() or self.deck.disconnected.is_set():
                     break
                 dirty = self.poll_studio(start=sec % STUDIO_POLL_SEC == STUDIO_POLL_SEC - 1)
+                if self.reset_pick and time.time() - self.reset_pick_at > RESET_PICK_SEC:  # 리셋 칸: 다시 '다음 리셋'으로
+                    self.reset_pick, dirty = 0, dirty or self.page == 1
                 # 깜빡이는 칸이 있을 때만: 그 세션 탭을 보고 있으면 확인 처리 (백그라운드, 화면 갱신을 막지 않게)
                 if SEEN_ACK and sec % SEEN_POLL_SEC == 0:
                     with self._studio_lock:
@@ -1133,8 +1283,6 @@ class Dashboard:
 
 
 def main() -> None:
-    import platform_compat
-
     platform_compat.ensure_normal_priority()  # Windows 작업 스케줄러가 낮춰 띄워도 keepalive 가 밀리지 않게
     try:
         dash = Dashboard()

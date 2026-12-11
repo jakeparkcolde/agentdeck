@@ -23,8 +23,7 @@ from agent_status import AGENT_CODES
 from config import AGENT_SOURCE, HOOK_HOSTS, STUDIO_ENABLED, STUDIO_HOST, TOWER_MAIN_TAB as _TAB, TOWER_SPACE as _SPACE
 
 HOST = STUDIO_HOST  # Herdr 에이전트가 도는 컴퓨터 (config.json studio.host)
-HERDR_APP = platform_compat.herdr_app()
-HC = platform_compat.herdr_core()
+HERDR_APP = platform_compat.herdr_app()  # macOS: ~/.local/bin/herdr-app
 REMOTE_CMD = "export PATH=$HOME/.local/bin:/opt/homebrew/bin:$PATH; herdr-core ls --json"
 AGENTS = AGENT_CODES
 ATTENTION = {"blocked", "error"}
@@ -243,6 +242,9 @@ def tower_split(ws: Workspace) -> tuple[list[Member], Workspace]:
     return panes, rest
 
 
+HC = platform_compat.herdr_core()  # herdr-core 명령줄 (hc)
+
+
 def _json(cmd: list[str]) -> dict | None:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=5,
@@ -253,7 +255,7 @@ def _json(cmd: list[str]) -> dict | None:
 
 
 def local_terminals() -> list[dict]:
-    """이 컴퓨터의 herdr-core 가 관리하는 살아 있는 터미널. CLI가 없으면 빈 목록."""
+    """이 컴퓨터의 herdr-core 가 돌리는 살아 있는 터미널들 (hc ls --json). herdr-core 가 없으면 []."""
     if not os.path.exists(HC):
         return []
     d = _json([HC, "ls", "--json"]) or {}
@@ -268,6 +270,25 @@ def foreground_pid(terminal: str) -> int:
         return int((d.get("foreground") or {}).get("pid") or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def focused_terminal() -> str:
+    """Herdr 창이 맨 앞이면 그 창에서 보고 있는 에이전트 주소(t7), 아니면 "". (Windows: 맨 앞 창 확인)"""
+    if platform_compat.foreground_exe() != "herdr-app.exe":
+        return ""
+    return str((_json([HERDR_APP, "status"]) or {}).get("agent") or "")
+
+
+def seen_in_herdr(terminal: str) -> bool:
+    """Herdr 창에서 이미 본 완료인지. Herdr 는 본 turn 을 herdr.seen 라벨에 적고, turn 이 그보다 크면 '완료',
+    아니면 '대기' 로 보여 준다 (그래서 Herdr 창에서 보면 완료 표시가 꺼진다)."""
+    d = _json([HC, "get", terminal, "--json"])
+    if not d or d.get("state") != "live":
+        return False
+    try:
+        return int((d.get("labels") or {}).get("herdr.seen", -1)) >= int(d.get("turn") or 0)
+    except (TypeError, ValueError):
+        return False
 
 
 def _do(*args: str) -> bool:

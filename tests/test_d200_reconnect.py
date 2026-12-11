@@ -25,6 +25,9 @@ class FakeHub:
         self.plugged = plugged
         self.gen = 0
         self.writes: list[bytes] = []
+        self.write_result: int | None = None
+        self.write_error = ""
+        self.write_attempts = 0
         self.lock = threading.Lock()
 
     def unplug(self) -> None:
@@ -67,7 +70,14 @@ class FakeDev:
         if not self._alive():
             raise OSError("write error")
         with self.hub.lock:
+            self.hub.write_attempts += 1
+            if self.hub.write_result is not None:
+                return self.hub.write_result
             self.hub.writes.append(bytes(data))
+        return len(data)
+
+    def error(self):
+        return self.hub.write_error
 
     def read(self, n, timeout):
         if not self._alive():
@@ -170,6 +180,58 @@ class ReconnectTest(unittest.TestCase):
         self.assertIn(d200.CMD_SMALL_WINDOW, cmds)
         self.assertIn(d200.CMD_SET_BUTTONS, cmds)  # 마지막 화면을 바로 다시 보낸다
         self.assertTrue(deck.connected.is_set())
+
+    def test_negative_write_result_stops_bundle_and_reconnects(self):
+        """Windows hidapi 의 -1 반환은 첫 패킷에서 전송을 멈추고 반쪽 연결을 폐기한다."""
+        deck = self.make(reconnect=True)
+        deck.set_buttons(self.screen)
+        previous_write = deck._last_write
+        disconnected = threading.Event()
+        deck.on_disconnect = disconnected.set
+        self.hub.write_result = -1  # 입력 read 는 살아 있지만 출력만 타임아웃
+        self.hub.write_error = "hid_write/WaitForSingleObject: timeout"
+        attempts = self.hub.write_attempts
+        packets = [b"\x00" * d200.PACKET for _ in range(3)]
+
+        deck._write(packets, remember=True)
+
+        self.assertEqual(self.hub.write_attempts, attempts + 1)  # 뒤의 두 패킷을 1초씩 보내지 않는다
+        self.assertFalse(deck.connected.is_set())
+        self.assertIsNone(deck.dev)
+        self.assertEqual(deck._last_write, previous_write)  # 실패를 성공한 keepalive 로 기록하지 않는다
+        self.assertTrue(disconnected.is_set())
+
+    def test_negative_write_result_raises_without_reconnect(self):
+        deck = self.make()
+        self.hub.write_result = -1
+        self.hub.write_error = "timeout"
+
+        with self.assertRaisesRegex(OSError, "timeout"):
+            deck.send(d200.CMD_BRIGHTNESS, b"80")
+
+        self.assertFalse(deck.connected.is_set())
+        self.assertIsNone(deck.dev)
+
+    def test_reconnect_after_negative_write_restores_screen(self):
+        deck = self.make(reconnect=True)
+        deck.set_brightness(80)
+        deck.set_small_window(d200.SMALL_BACKGROUND)
+        deck.set_buttons(self.screen)
+        self.hub.write_result = -1
+        deck.send(d200.CMD_BRIGHTNESS, b"80")
+        self.assertIsNone(deck.dev)
+
+        self.hub.clear()
+        self.hub.write_result = None  # 출력 엔드포인트가 다시 살아남
+        connected = threading.Event()
+        deck.on_connect = connected.set
+        deck.start()
+
+        self.assertTrue(connected.wait(3))
+        cmds = self.hub.cmds()
+        self.assertIn(d200.CMD_BRIGHTNESS, cmds)
+        self.assertIn(d200.CMD_SMALL_WINDOW, cmds)
+        self.assertIn(d200.CMD_SET_BUTTONS, cmds)
 
     def test_unplug_and_replug_revives_stuck_device_and_restores_screen(self):
         revive = self.enterContext(mock.patch.object(d200, "revive_stuck_device", return_value=True))

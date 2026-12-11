@@ -7,10 +7,6 @@ macOS 에서는 원래 코드와 똑같이 동작하고, Windows · Linux 에서
   ui_language            시스템 표시 언어
   python_cmd             훅 · 상태 수집에 쓸 Python 실행 명령
   pid_alive              프로세스가 살아 있는지 (Windows 에서 os.kill(pid, 0) 은 그 프로세스를 죽인다!)
-  activate_pid / _hwnd   Windows: 그 앱 창을 맨 앞으로 (덱에서 세션 칸을 눌렀을 때)
-  select_terminal_tab    Windows Terminal: 그 세션의 탭을 고른다 (UI Automation)
-  foreground_terminal_tab_info  Windows Terminal: 지금 맨 앞에 보이는 탭 (본 알림을 확인 처리할 때)
-  run_cli                PATH 의 명령 실행 (code · cursor 로 프로젝트 창 열기)
   open_target            주소 · 파일 · 앱 열기
   notify                 데스크톱 알림
   local_machine_stats    이 컴퓨터의 CPU · 메모리 · 디스크 (macOS 는 machines.py 의 bash 스크립트를 그대로 쓴다)
@@ -226,34 +222,79 @@ def activate_pid(pid: int) -> bool:
 
 
 def _image_name(pid: int) -> str:
-    """Windows: 프로세스 실행 파일 이름(소문자). 모르면 빈 문자열."""
+    """Windows: 프로세스 실행 파일 이름 (소문자, 예: herdr-app.exe). 모르면 ""."""
     import ctypes
     from ctypes import wintypes
 
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(0x1000, False, pid)
-    if not handle:
+    h = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
         return ""
     try:
         buf, size = ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
-        ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+        ok = kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
         return buf.value.rsplit("\\", 1)[-1].lower() if ok else ""
     finally:
-        kernel32.CloseHandle(handle)
+        kernel32.CloseHandle(h)
+
+
+def foreground_pid() -> int:
+    """Windows: 맨 앞 창의 프로세스 ID. 다른 OS 나 모르면 0."""
+    if not IS_WINDOWS:
+        return 0
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def foreground_exe() -> str:
+    """Windows: 맨 앞 창의 실행 파일 이름 (소문자). 다른 OS 나 모르면 ""."""
+    return _image_name(foreground_pid()) if IS_WINDOWS else ""
+
+
+def foreground_bundle() -> str:
+    """macOS: 맨 앞 앱의 bundle identifier. 다른 OS 나 모르면 "".
+
+    lsappinfo reads LaunchServices directly and does not require Accessibility
+    or Apple Events permission, unlike querying System Events with AppleScript.
+    """
+    if not IS_MAC:
+        return ""
+    tool = "/usr/bin/lsappinfo"
+    try:
+        front = subprocess.run([tool, "front"], capture_output=True, text=True,
+                               timeout=2).stdout.strip()
+        if not front:
+            return ""
+        info = subprocess.run([tool, "info", "-only", "bundleID", front],
+                              capture_output=True, text=True, timeout=2).stdout
+        match = re.search(r'"?(?:bundleID|CFBundleIdentifier)"?\s*=\s*"([^"]+)"',
+                          info, re.IGNORECASE)
+        return match.group(1).lower() if match else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def find_app_window(exe: str) -> int:
-    """Windows: 실행 파일 이름이 같은 보이는 최상위 창의 핸들. 없으면 0."""
+    """Windows: 실행 파일 이름(예: WindowsTerminal.exe)이 같은 보이는 창 중 맨 위 것의 핸들. 없으면 0."""
     if not IS_WINDOWS or not exe:
         return 0
     import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    want, found = exe.lower(), []
+    want = exe.lower()
+    found: list[int] = []
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def each(hwnd, _):
+    def each(hwnd, _):  # EnumWindows 는 위에 있는 창부터 돌려준다
         if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4) or not user32.GetWindowTextLengthW(hwnd):
             return True
         pid = wintypes.DWORD()
@@ -279,7 +320,11 @@ def _herdr_executable(folder: str, exe: str) -> str:
 
 
 def herdr_app() -> str:
-    """Herdr 데스크톱 앱/CLI. macOS와 Windows 기본 설치 위치를 우선한다."""
+    """Herdr 데스크톱 앱(herdr-app) 실행 파일. 앱이면서 명령줄 도구다 (ls · do …).
+
+    macOS: ~/.local/bin/herdr-app, Windows: %LOCALAPPDATA%\\Programs\\herdr-app\\herdr-app.exe (설치 스크립트 기본 위치).
+    거기 없으면 PATH 에서 찾는다.
+    """
     if IS_WINDOWS:
         return _herdr_executable("herdr-app", "herdr-app.exe")
     else:
@@ -288,7 +333,8 @@ def herdr_app() -> str:
 
 
 def herdr_core() -> str:
-    """herdr-core CLI(hc). macOS와 Windows 기본 설치 위치를 우선한다."""
+    """herdr-core 명령줄 도구(hc). macOS: ~/.local/bin/hc, Windows: %LOCALAPPDATA%\\Programs\\herdr-core\\hc.exe.
+    거기 없으면 PATH 에서 찾는다."""
     if IS_WINDOWS:
         return _herdr_executable("herdr-core", "hc.exe")
     else:
@@ -297,7 +343,7 @@ def herdr_core() -> str:
 
 
 def raise_herdr() -> bool:
-    """Herdr 창을 맨 앞으로 가져오고, 실행 중이 아니면 연다."""
+    """Herdr 창을 맨 앞으로 (없으면 연다). macOS 는 원래대로 open -a Herdr."""
     if IS_WINDOWS:
         hwnd = find_app_window("herdr-app.exe")
         if hwnd:
@@ -311,43 +357,17 @@ def raise_herdr() -> bool:
         return False
 
 
-def foreground_pid() -> int:
-    """Windows: 맨 앞 창의 프로세스 ID. 다른 OS 나 모르면 0."""
-    if not IS_WINDOWS:
-        return 0
-    import ctypes
-    from ctypes import wintypes
+def open_app(target: str, focus: str = "", new: bool = False) -> bool:
+    """앱 바로가기: 이미 켜져 있으면 그 창을 앞으로, 없으면 연다. new=True 면 늘 새로 연다.
 
-    user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
-    if not hwnd:
-        return 0
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return int(pid.value)
-
-
-def foreground_bundle() -> str:
-    """macOS: 맨 앞 앱의 bundle identifier. 다른 OS 나 모르면 "".
-
-    lsappinfo reads LaunchServices directly and does not require Accessibility
-    or Apple Events permission, unlike querying System Events with AppleScript.
+    focus: Windows 에서 찾을 실행 파일 이름 (예: WindowsTerminal.exe). macOS 는 open 이 이미 이렇게 동작한다.
     """
-    if not IS_MAC:
-        return ""
-    tool = "/usr/bin/lsappinfo"
-    try:
-        front = subprocess.run([tool, "front"], capture_output=True, text=True,
-                               timeout=2).stdout.strip()
-        if not front:
-            return ""
-        info = subprocess.run([tool, "info", "-only", "bundleID", front],
-                              capture_output=True, text=True, timeout=2).stdout
-        match = re.search(r'"?(?:bundleID|CFBundleIdentifier)"?\s*=\s*"([^"]+)"',
-                          info, re.IGNORECASE)
-        return match.group(1).lower() if match else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
+    if not new and focus and IS_WINDOWS:
+        hwnd = find_app_window(focus)
+        if hwnd:
+            activate_hwnd(hwnd)  # 권한 때문에 실패해도 작업 표시줄이 깜빡이므로 새로 열지 않는다
+            return True
+    return open_target(target)
 
 
 def activate_hwnd(hwnd: int) -> bool:

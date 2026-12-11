@@ -192,6 +192,9 @@ class Button:
     image: bytes | None = None  # 미리 그린 196x196 PNG (어항 등). 있으면 그대로 보낸다  # 헤더가 사용자 데이터(종목·프로젝트·pane 이름)면 번역하지 않음
     fill: float | None = None  # 0~1: 아래에서부터 칸을 채우는 비율 (타이머)
     fill_color: str = "#f7768e"
+    name_first: bool = False  # header(이름)를 위쪽에 크게 최대 두 줄, title(상태)은 그 아래 중간 크기 (작업 현황)
+    # name_first 일 때 이름 뒤에 칠하는 띠 색 (에이전트 구분). 여러 색이면 가로로 나눠 칠한다 (Claude + Codex 섞임)
+    header_bg: str | list[str] | None = None
 
 
 def _fit(d: ImageDraw.ImageDraw, text: str, size: int, max_w: int) -> ImageFont.FreeTypeFont:
@@ -236,6 +239,54 @@ def _render_bars(d: ImageDraw.ImageDraw, btn: Button) -> None:
         d.text((ICON / 2, min(y + 10, ICON - 16)), btn.sub, font=lab, fill="#a9b1d6", anchor="mm")
 
 
+_NAME_BREAKS = "-_./· "  # 이름을 두 줄로 나눌 때 우선 끊는 자리 (구분 기호는 윗줄 끝에 남긴다)
+
+
+def _two_lines(d: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont, max_w: int) -> list[str] | None:
+    """두 줄로 나눠 둘 다 max_w 안에 들어가면 그 두 줄 (두 줄 길이가 비슷한 자리). 구분 기호 자리를 먼저, 없으면 글자 단위."""
+    cuts = [i + 1 for i, ch in enumerate(text[:-1]) if ch in _NAME_BREAKS] or list(range(1, len(text)))
+    best = None
+    for c in cuts:
+        a, b = text[:c].rstrip(), text[c:].lstrip()
+        wa, wb = d.textlength(a, font=f), d.textlength(b, font=f)
+        if a and b and wa <= max_w and wb <= max_w and (best is None or max(wa, wb) < best[0]):
+            best = (max(wa, wb), [a, b])
+    return best[1] if best else None
+
+
+def wrap_name(d: ImageDraw.ImageDraw, text: str, max_w: int, sizes=range(36, 15, -2)) -> tuple[list[str], ImageFont.FreeTypeFont]:
+    """이름을 최대 두 줄로, 들어가는 가장 큰 글씨로.
+
+    한 줄로 들어가는 글씨가 두 줄 글씨보다 조금(6px 이하)만 작으면 한 줄이 낫다 (짧은 이름을 괜히 끊지 않게).
+    """
+    fonts = {s: ImageFont.truetype(FONT_PATH, s) for s in sizes}
+    one = next((s for s in sizes if d.textlength(text, font=fonts[s]) <= max_w), None)
+    two = next(((s, ls) for s in sizes if (ls := _two_lines(d, text, fonts[s], max_w))), None)
+    if one and (not two or one >= two[0] - 6):
+        return [text], fonts[one]
+    if two:
+        return two[1], fonts[two[0]]
+    return [text], fonts[sizes[-1]]  # 그래도 안 들어가면 가장 작은 글씨 한 줄 (잘릴 수 있음)
+
+
+def _render_name_first(d: ImageDraw.ImageDraw, btn: Button) -> None:
+    lines, f = wrap_name(d, btn.header, ICON - 20)
+    color = btn.header_fg or btn.fg
+    if btn.header_bg:  # 이름 띠: 칸 위쪽을 위·좌·우 끝까지 칠한다 (위 = 에이전트 색, 아래 = 상태 색으로 깔끔하게 나뉘게)
+        colors = [btn.header_bg] if isinstance(btn.header_bg, str) else list(btn.header_bg)
+        w = ICON / len(colors)
+        for i, c in enumerate(colors):  # 여러 색이면 세로로 나눠 나란히
+            d.rectangle((int(w * i), 0, int(w * (i + 1)), 100), fill=c)
+    step = f.size + 4
+    top = 58 - (len(lines) - 1) * step / 2  # 한 줄이면 58, 두 줄이면 위아래로 벌린다
+    for i, line in enumerate(lines):
+        d.text((ICON / 2, top + i * step), line, font=f, fill=color, anchor="mm")
+    d.text((ICON / 2, 124), btn.title, font=_fit(d, btn.title, 32, ICON - 20), fill=btn.accent or btn.fg, anchor="mm")
+    if btn.sub:
+        d.text((ICON / 2, 160), btn.sub, font=_fit(d, btn.sub, 20, ICON - 20),
+               fill="#a9b1d6" if btn.fg == "#ffffff" else btn.fg, anchor="mm")
+
+
 def render_icon(btn: Button) -> bytes:
     """버튼 정보를 196x196 PNG 로 그린다. 문구는 화면 언어(i18n)에 맞춰 바꾼다."""
     from dataclasses import replace
@@ -253,6 +304,11 @@ def render_icon(btn: Button) -> bytes:
         d.rectangle((0, top, ICON, ICON), fill=btn.fill_color)
     if btn.border:
         d.rounded_rectangle((2, 2, ICON - 3, ICON - 3), 18, outline=btn.border, width=5)
+    if btn.name_first and btn.header:
+        _render_name_first(d, btn)
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
     if btn.bars:
         _render_bars(d, btn)
         buf = io.BytesIO()
@@ -490,9 +546,11 @@ class D200:
         self.connected.set()
         return True
 
-    def _drop(self) -> None:
-        """끊긴 장치를 닫는다 (읽기 스레드에서만 부른다)."""
+    def _drop(self, expected=None) -> bool:
+        """현재 장치를 닫는다. expected 가 주어졌는데 이미 다른 핸들이면 건드리지 않는다."""
         with self._lock:
+            if expected is not None and self.dev is not expected:
+                return False
             dev, self.dev = self.dev, None
         self.connected.clear()
         if dev is not None:
@@ -500,6 +558,7 @@ class D200:
                 dev.close()
             except (OSError, ValueError):
                 pass
+        return dev is not None
 
     def _restore_after_reconnect(self) -> None:
         """다시 연 장치에 밝기 · 작은 창 모드 · 마지막 화면을 다시 보낸다."""
@@ -514,20 +573,52 @@ class D200:
             threading.Thread(target=self.on_connect, daemon=True).start()  # 읽기를 막지 않게
 
     # ---- 송신 ----
-    def _write(self, packets: list[bytes], remember: bool = False) -> None:
+    @staticmethod
+    def _write_error(dev) -> OSError:
+        """hidapi 는 쓰기 타임아웃을 예외 대신 -1 로 돌려줄 수 있다."""
+        try:
+            detail = dev.error()
+        except (AttributeError, OSError, ValueError):
+            detail = ""
+        return OSError(f"HID write failed: {detail}" if detail else "HID write failed")
+
+    def _write(self, packets: list[bytes] | None, remember: bool = False) -> None:
+        failed = None
+        dev = None
         with self._lock:
+            if packets is None:
+                packets = self._last_buttons
             if remember:
                 self._last_buttons = packets
-            if self.dev is None:  # 끊겨 있음: 다시 연결되면 마지막 화면을 보낸다
+            if not packets or self.dev is None:  # 끊겨 있음: 다시 연결되면 마지막 화면을 보낸다
                 return
+            dev = self.dev
             try:
                 for p in packets:
-                    self.dev.write(b"\x00" + p)  # report ID 0 (번호 없는 리포트)
+                    written = dev.write(b"\x00" + p)  # report ID 0 (번호 없는 리포트)
+                    if written < 0:  # cython-hidapi 는 Windows 쓰기 타임아웃 때 예외를 던지지 않고 -1 을 반환한다
+                        raise self._write_error(dev)
+            except (OSError, ValueError) as e:
+                failed = e
+                if self.dev is dev:
+                    self.dev = None
+                    self.connected.clear()
+            else:
+                self._last_write = time.monotonic()
+                return
+
+        # hid_close 가 Windows 의 대기 중인 I/O 를 취소하게 잠금 밖에서 닫는다.
+        # 읽기 스레드는 self.dev 가 이미 바뀐 것을 보고 같은 핸들을 다시 끊지 않는다.
+        if dev is not None:
+            try:
+                dev.close()
             except (OSError, ValueError):
-                if not self.reconnect:
-                    raise
-                return  # 끊김은 _read_loop 가 알아채고 다시 연다
-            self._last_write = time.monotonic()
+                pass
+        if not self.reconnect:
+            raise failed
+        _log(t("장치 쓰기에 실패했어요. 다시 연결합니다", "device write failed; reconnecting"))
+        if self.on_disconnect:
+            self.on_disconnect()
 
     def send(self, cmd: int, data: bytes) -> None:
         self._write([_frame(cmd, len(data), data)])
@@ -562,18 +653,8 @@ class D200:
         self._write(packets, remember=not partial)
 
     def _resend_buttons(self) -> None:
-        # 기억한 패킷을 꺼내는 것과 보내는 것을 한 잠금 안에서 해서, 그 사이 새 화면이 나가도 옛 화면으로 덮지 않는다
-        with self._lock:
-            if not self._last_buttons or self.dev is None:
-                return
-            try:
-                for p in self._last_buttons:
-                    self.dev.write(b"\x00" + p)
-            except (OSError, ValueError):
-                if not self.reconnect:
-                    raise
-                return
-            self._last_write = time.monotonic()
+        # None 은 _write 가 잠금을 잡은 뒤 마지막 화면을 고르게 한다. 그 사이 새 화면이 나가도 옛 화면으로 덮지 않는다.
+        self._write(None)
 
     # ---- 수신 ----
     def _parse(self, r: bytes) -> None:
@@ -589,7 +670,10 @@ class D200:
             if self.profile.wide_press_restore and ev.kind == "button" and ev.index >= WIDE_INDEX:
                 self._schedule_restore()
             if self.on_event:
-                self.on_event(ev)
+                try:
+                    self.on_event(ev)
+                except Exception as e:  # 처리 중 오류가 읽기 스레드를 죽이면 그 뒤 입력이 전부 끊긴다
+                    _log(f"input handler error: {e!r}")
         elif cmd == IN_DEVICE_INFO and self.on_info:
             self.on_info(data.split(b"\x00")[0].decode("ascii", "replace"))
 
@@ -630,7 +714,8 @@ class D200:
             try:
                 r = dev.read(PACKET, 100)
             except (OSError, ValueError):
-                self._drop()
+                if not self._drop(expected=dev):
+                    continue  # 쓰기 실패 쪽에서 이미 이 핸들을 닫았다
                 if not self.reconnect:
                     # 끊김 표시 후 종료 (상위에서 프로세스를 끝내면 launchd 가 재시작)
                     self.disconnected.set()
